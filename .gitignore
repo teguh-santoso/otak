@@ -1,0 +1,6 @@
+bin/
+dist/
+*.otak
+*.otak.tmp
+*.test
+.DS_Store
