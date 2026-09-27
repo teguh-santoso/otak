@@ -37,10 +37,46 @@ func (o *ollama) Name() string { return "ollama/" + o.model }
 // Key returns "ollama/<model>@<dim>", or "" before the first embedding.
 func (o *ollama) Key() string { return o.key }
 
-// Detect probes the local Ollama server and picks an embedding model.
-// It returns nil (not an error) when Ollama is unreachable or has no
-// embedding model — lexical search stays fully functional.
+// Detect picks an embedding provider.
+//
+// OTAK_EMBED_PROVIDER selects it: "googleai" (Google AI API), "ollama"
+// (local server), or "auto" (default): Google when an API key is present,
+// otherwise Ollama. It returns nil (not an error) when nothing is
+// available — lexical search stays fully functional.
 func Detect(ctx context.Context) Embedder {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("OTAK_EMBED_PROVIDER"))) {
+	case "googleai", "google", "gemini":
+		return detectGoogle()
+	case "ollama":
+		return detectOllama(ctx)
+	default: // auto
+		if g := detectGoogle(); g != nil {
+			return g
+		}
+		return detectOllama(ctx)
+	}
+}
+
+// detectGoogle builds the Google AI provider, or nil when no API key is set.
+func detectGoogle() Embedder {
+	key := firstEnv("GOOGLE_AI_API_KEY", "GEMINI_API_KEY")
+	if key == "" {
+		return nil
+	}
+	return newGoogleAI(key, os.Getenv("OTAK_GOOGLE_API_BASE"), os.Getenv("OTAK_EMBED_MODEL"))
+}
+
+func firstEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// detectOllama probes the local Ollama server and picks an embedding model.
+func detectOllama(ctx context.Context) Embedder {
 	host := os.Getenv("OLLAMA_HOST")
 	if host == "" {
 		host = os.Getenv("OTAK_OLLAMA_HOST")

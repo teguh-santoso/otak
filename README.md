@@ -56,9 +56,17 @@ Panduan per agen: [OpenClaw](docs/integrations/openclaw.md) ·
 
 ## Embedding (opsional)
 
-Jika Ollama berjalan di `127.0.0.1:11434`, `otak` memakai model
-`nomic-embed-text` untuk pencarian semantik. Tanpa Ollama, pencarian tetap
-jalan dengan BM25. Ganti provider: `otak reembed`.
+`OTAK_EMBED_PROVIDER` memilih penyedia: `googleai` (API Google AI),
+`ollama` (server lokal), atau `auto` (default: Google bila
+`GOOGLE_AI_API_KEY`/`GEMINI_API_KEY` ada, kalau tidak Ollama).
+
+- **Google AI**: `GOOGLE_AI_API_KEY=... otak search ...`
+  (model default `gemini-embedding-001`, override via `OTAK_EMBED_MODEL`).
+- **Ollama**: jika berjalan di `127.0.0.1:11434`, `otak` memakai model
+  `nomic-embed-text` untuk pencarian semantik.
+
+Tanpa keduanya, pencarian tetap jalan dengan BM25. Ganti provider:
+`otak reembed` (menulis ulang semua vektor + kunci embedding file).
 
 ## Format
 
