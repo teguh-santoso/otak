@@ -339,6 +339,57 @@ func SyncHTTP(ctx context.Context, s *store.Store, hubURL, token, passphrase str
 			break
 		}
 	}
+
+	// 4. Sync content-addressed blobs (for binary artifacts & attachments).
+	if res, err := doReq(http.MethodGet, base+"/v1/sync/blobs", nil); err == nil && res.StatusCode == http.StatusOK {
+		var remoteList struct {
+			Blobs []store.BlobInfo `json:"blobs"`
+		}
+		_ = json.NewDecoder(res.Body).Decode(&remoteList)
+		res.Body.Close()
+		remoteSet := map[string]bool{}
+		for _, rb := range remoteList.Blobs {
+			remoteSet[rb.SHA256] = true
+		}
+		localSet := map[string]bool{}
+		for _, lb := range s.ListBlobs() {
+			localSet[lb.SHA256] = true
+			if remoteSet[lb.SHA256] {
+				continue
+			}
+			data, info, err := s.ReadBlob(lb.SHA256)
+			if err != nil {
+				continue
+			}
+			pktBytes, _ := json.Marshal(blobPacket{Info: info, Data: data})
+			if putRes, err := doReq(http.MethodPut, base+"/v1/sync/blobs/"+lb.SHA256, pktBytes); err == nil {
+				if putRes.StatusCode == http.StatusOK {
+					stats.BlobsUp++
+				}
+				putRes.Body.Close()
+			}
+		}
+		for _, rb := range remoteList.Blobs {
+			if localSet[rb.SHA256] {
+				continue
+			}
+			getRes, err := doReq(http.MethodGet, base+"/v1/sync/blobs/"+rb.SHA256, nil)
+			if err != nil {
+				continue
+			}
+			var bp blobPacket
+			err = json.NewDecoder(getRes.Body).Decode(&bp)
+			getRes.Body.Close()
+			if err == nil && len(bp.Data) > 0 {
+				if _, err := s.PutBlob("", bp.Info.Name, bp.Info.MIME, bp.Info.Caption, bp.Data); err == nil {
+					stats.BlobsDown++
+				}
+			}
+		}
+	} else if res != nil {
+		res.Body.Close()
+	}
+
 	return stats, nil
 }
 

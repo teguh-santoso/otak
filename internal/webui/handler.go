@@ -38,26 +38,32 @@ func Handler(b *brain.Brain, version string) http.Handler {
 	mux.HandleFunc("GET /api/items", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		f := store.ListFilter{
-			OnlyAtoms:  q.Get("only") == "atoms",
-			OnlyNotes:  q.Get("only") == "notes",
-			Scope:      q.Get("scope"),
-			Tag:        q.Get("tag"),
-			PathPrefix: q.Get("prefix"),
-			OrderBy:    q.Get("order"),
-			Limit:      500,
+			OnlyAtoms:     q.Get("only") == "atoms",
+			OnlyNotes:     q.Get("only") == "notes",
+			OnlyArtifacts: q.Get("only") == "artifacts",
+			Workspace:     q.Get("workspace"),
+			Scope:         q.Get("scope"),
+			Tag:           q.Get("tag"),
+			PathPrefix:    q.Get("prefix"),
+			OrderBy:       q.Get("order"),
+			Limit:         500,
 		}
 		if f.OnlyAtoms && f.OrderBy == "" {
 			f.OrderBy = "importance"
 		}
 		items := b.Store().ListItems(f)
-		// Strip full note body from listing payload for snappy startup.
+		// Strip full note/artifact body from listing payload for snappy startup.
 		type summary struct {
 			ID         string   `json:"id"`
 			Kind       string   `json:"kind"`
+			Workspace  string   `json:"workspace"`
 			Path       string   `json:"path,omitempty"`
 			Title      string   `json:"title"`
 			Summary    string   `json:"summary,omitempty"`
 			Body       string   `json:"body,omitempty"`
+			Caption    string   `json:"caption,omitempty"`
+			MIME       string   `json:"mime,omitempty"`
+			SHA256     string   `json:"sha256,omitempty"`
 			Tags       []string `json:"tags,omitempty"`
 			Entity     string   `json:"entity,omitempty"`
 			Scope      string   `json:"scope"`
@@ -69,10 +75,10 @@ func Handler(b *brain.Brain, version string) http.Handler {
 		out := make([]summary, 0, len(items))
 		for _, it := range items {
 			s := summary{
-				ID: it.ID, Kind: it.Kind, Path: it.Path, Title: it.Title,
-				Summary: it.Summary, Tags: it.Tags, Entity: it.Entity,
-				Scope: it.Scope, Importance: it.Importance, Pinned: it.Pinned,
-				UpdatedAt: it.UpdatedAt, SourceRef: it.SourceRef,
+				ID: it.ID, Kind: it.Kind, Workspace: it.Workspace, Path: it.Path, Title: it.Title,
+				Summary: it.Summary, Caption: it.Caption, MIME: it.MIME, SHA256: it.SHA256,
+				Tags: it.Tags, Entity: it.Entity, Scope: it.Scope, Importance: it.Importance,
+				Pinned: it.Pinned, UpdatedAt: it.UpdatedAt, SourceRef: it.SourceRef,
 			}
 			if store.IsAtomKind(it.Kind) {
 				s.Body = it.Body
@@ -377,6 +383,147 @@ func Handler(b *brain.Brain, version string) http.Handler {
 		http.ServeFile(w, r, tmp)
 	})
 
+	mux.HandleFunc("GET /api/workspaces", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, b.Store().ListWorkspaces())
+	})
+
+	mux.HandleFunc("POST /api/workspaces", func(w http.ResponseWriter, r *http.Request) {
+		var ws store.Workspace
+		if err := json.NewDecoder(r.Body).Decode(&ws); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if strings.TrimSpace(ws.Slug) == "" && strings.TrimSpace(ws.Name) != "" {
+			ws.Slug = ws.Name
+		}
+		if err := b.Store().PutWorkspace(&ws); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, ws)
+	})
+
+	mux.HandleFunc("GET /api/workspace/{slug}/zip", func(w http.ResponseWriter, r *http.Request) {
+		slug := store.NormalizeWorkspaceSlug(r.PathValue("slug"))
+		w.Header().Set("Content-Type", "application/zip")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="otak-%s.zip"`, slug))
+		_ = b.Store().ExportWorkspaceZip(slug, w)
+	})
+
+	mux.HandleFunc("POST /api/artifact", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
+			if err := r.ParseMultipartForm(store.MaxBlobSize); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			file, hdr, err := r.FormFile("file")
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, "file wajib diisi")
+				return
+			}
+			defer file.Close()
+			data, err := io.ReadAll(io.LimitReader(file, store.MaxBlobSize+1))
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			p := r.FormValue("path")
+			if p == "" {
+				p = hdr.Filename
+			}
+			res, err := b.SaveArtifact(r.Context(), brain.ArtifactInput{
+				Workspace: r.FormValue("workspace"),
+				Path:      p,
+				Title:     r.FormValue("title"),
+				Data:      data,
+				Caption:   r.FormValue("caption"),
+				Source:    "webui",
+			})
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			it, _ := b.Store().GetItem(res.ID)
+			writeJSON(w, http.StatusOK, map[string]any{"item": it, "revisions": b.Store().ListRevisions(it.ID, 15)})
+			return
+		}
+		var req struct {
+			ID        string   `json:"id"`
+			Workspace string   `json:"workspace"`
+			Path      string   `json:"path"`
+			Title     string   `json:"title"`
+			Body      string   `json:"body"`
+			Caption   string   `json:"caption"`
+			MIME      string   `json:"mime"`
+			Tags      []string `json:"tags"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		res, err := b.SaveArtifact(r.Context(), brain.ArtifactInput{
+			ID: req.ID, Workspace: req.Workspace, Path: req.Path, Title: req.Title,
+			Content: req.Body, Caption: req.Caption, MIME: req.MIME, Tags: req.Tags, Source: "webui",
+		})
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		it, _ := b.Store().GetItem(res.ID)
+		writeJSON(w, http.StatusOK, map[string]any{"item": it, "revisions": b.Store().ListRevisions(it.ID, 15)})
+	})
+
+	mux.HandleFunc("GET /api/artifact/{id}/raw", func(w http.ResponseWriter, r *http.Request) {
+		it, ok := b.Store().GetItem(r.PathValue("id"))
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		name := filepath.Base(it.Path)
+		if name == "" || name == "." {
+			name = it.ID
+		}
+		ct := it.MIME
+		if ct == "" {
+			ct = "text/plain; charset=utf-8"
+		}
+		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))
+		if it.SHA256 != "" {
+			data, _, err := b.Store().ReadBlob(it.SHA256)
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write(data)
+			return
+		}
+		_, _ = w.Write([]byte(it.Body))
+	})
+
+	mux.HandleFunc("POST /api/revisions/restore", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ItemID string `json:"item_id"`
+			RevID  int64  `json:"rev_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		it, err := b.Store().RestoreRevision(req.ItemID, req.RevID)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		parsed := markdown.Parse(it.Body, it.Title)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"item":      it,
+			"outline":   parsed.Outline,
+			"backlinks": b.Store().Backlinks(it.ID),
+			"revisions": b.Store().ListRevisions(it.ID, 15),
+		})
+	})
+
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			if _, err := fs.Stat(sub, strings.TrimPrefix(r.URL.Path, "/")); err != nil {
@@ -391,6 +538,7 @@ func Handler(b *brain.Brain, version string) http.Handler {
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
 }

@@ -65,6 +65,7 @@ func Init(path string) (*Store, error) {
 		}
 	}
 	s.clock = hlc.NewClock(deviceID)
+	s.ensureWorkspaceSchema()
 	return s, nil
 }
 
@@ -101,6 +102,7 @@ func Open(path string, readOnly bool) (*Store, error) {
 	}
 	s.clock = hlc.NewClock(meta.DeviceID)
 	s.clock.Seed(meta.LastHLC)
+	s.ensureWorkspaceSchema()
 	return s, nil
 }
 
@@ -243,8 +245,9 @@ func (s *Store) putItemLocked(it *Item, emitEvent bool) error {
 	if it.Importance <= 0 {
 		it.Importance = 1
 	}
+	it.Workspace = NormalizeWorkspaceSlug(it.Workspace)
 
-	// Parse Markdown features for notes.
+	// Parse Markdown features for notes and text artifacts.
 	var parsed markdown.Parsed
 	if IsNoteKind(it.Kind) {
 		if it.Path == "" {
@@ -272,6 +275,21 @@ func (s *Store) putItemLocked(it *Item, emitEvent bool) error {
 		}
 		if it.Summary == "" {
 			it.Summary = parsed.Summary
+		}
+	} else if IsArtifactKind(it.Kind) {
+		if it.Path == "" {
+			it.Path = markdown.Slugify(it.Title) + ".txt"
+		}
+		it.Path = normalizePath(it.Path)
+		if it.MIME == "" {
+			it.MIME = DetectMIME(it.Path, []byte(it.Body))
+		}
+		if it.Summary == "" {
+			if it.Caption != "" {
+				it.Summary = it.Caption
+			} else if it.Body != "" {
+				it.Summary = markdown.AutoSummary(it.Body, "")
+			}
 		}
 	}
 
@@ -304,6 +322,9 @@ func (s *Store) putItemLocked(it *Item, emitEvent bool) error {
 }
 
 func (s *Store) writeItemTx(tx *sql.Tx, it *Item, parsed markdown.Parsed, emitEvent bool) error {
+	if it.Workspace == "" {
+		it.Workspace = "default"
+	}
 	propsJSON, _ := json.Marshal(it.Properties)
 	if len(propsJSON) == 0 || string(propsJSON) == "null" {
 		propsJSON = []byte("{}")
@@ -323,13 +344,13 @@ func (s *Store) writeItemTx(tx *sql.Tx, it *Item, parsed markdown.Parsed, emitEv
 
 	_, err := tx.Exec(`
 		INSERT INTO items(
-			id, kind, path, scope, entity, title, body, summary, properties_json,
+			id, kind, workspace, path, scope, entity, title, body, summary, properties_json,
 			tags_json, links_json, lang, importance, pinned, status, source, source_ref,
 			supersedes, caption, ocr, mime, sha256, device_id, created_at, updated_at,
 			hlc, base_hlc, deleted_at, expires_at
-		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET
-			kind=excluded.kind, path=excluded.path, scope=excluded.scope, entity=excluded.entity,
+			kind=excluded.kind, workspace=excluded.workspace, path=excluded.path, scope=excluded.scope, entity=excluded.entity,
 			title=excluded.title, body=excluded.body, summary=excluded.summary,
 			properties_json=excluded.properties_json, tags_json=excluded.tags_json,
 			links_json=excluded.links_json, lang=excluded.lang, importance=excluded.importance,
@@ -338,13 +359,24 @@ func (s *Store) writeItemTx(tx *sql.Tx, it *Item, parsed markdown.Parsed, emitEv
 			ocr=excluded.ocr, mime=excluded.mime, sha256=excluded.sha256, device_id=excluded.device_id,
 			updated_at=excluded.updated_at, hlc=excluded.hlc, base_hlc=excluded.base_hlc,
 			deleted_at=excluded.deleted_at, expires_at=excluded.expires_at
-	`, it.ID, it.Kind, it.Path, it.Scope, it.Entity, it.Title, it.Body, it.Summary,
+	`, it.ID, it.Kind, it.Workspace, it.Path, it.Scope, it.Entity, it.Title, it.Body, it.Summary,
 		string(propsJSON), string(tagsJSON), string(linksJSON), it.Lang, it.Importance,
 		pinned, it.Status, it.Source, it.SourceRef, it.Supersedes, it.Caption, it.OCR,
 		it.MIME, it.SHA256, it.DeviceID, it.CreatedAt, it.UpdatedAt, it.HLC, it.BaseHLC,
 		it.DeletedAt, it.ExpiresAt)
 	if err != nil {
 		return err
+	}
+
+	// Ensure referenced workspace exists when syncing or writing.
+	_, _ = tx.Exec(`
+		INSERT OR IGNORE INTO workspaces(slug, name, description, status, device_id, created_at, updated_at, hlc)
+		VALUES(?, ?, '', 'active', ?, ?, ?, '')`,
+		it.Workspace, it.Workspace, it.DeviceID, it.CreatedAt, it.UpdatedAt)
+
+	// Link blob if artifact/asset references one.
+	if it.SHA256 != "" {
+		_, _ = tx.Exec(`INSERT OR IGNORE INTO item_blobs(item_id, sha256) VALUES(?, ?)`, it.ID, it.SHA256)
 	}
 
 	// Rebuild secondary indexes for this item.
@@ -410,6 +442,20 @@ func (s *Store) writeItemTx(tx *sql.Tx, it *Item, parsed markdown.Parsed, emitEv
 				dst := resolveTargetTx(tx, lk.Target)
 				_, _ = tx.Exec(`INSERT INTO links(src_id, dst_id, target_text, heading, kind, context) VALUES(?,?,?,?,?,?)`,
 					it.ID, dst, lk.Target, lk.Heading, kind, lk.Context)
+			}
+		} else if IsArtifactKind(it.Kind) && strings.Contains(strings.ToLower(it.MIME), "markdown") && strings.TrimSpace(it.Body) != "" {
+			parsed = markdown.Parse(it.Body, it.Title)
+			for _, ch := range parsed.Chunks {
+				res, err := tx.Exec(`
+					INSERT INTO chunks(item_id, ord, anchor, heading_path, text, token_est)
+					VALUES(?,?,?,?,?,?)`,
+					it.ID, ch.Ord, ch.Anchor, ch.HeadingPath, ch.Text, ch.TokenEst)
+				if err != nil {
+					return err
+				}
+				cid, _ := res.LastInsertId()
+				_, _ = tx.Exec(`INSERT INTO chunks_fts(chunk_id, item_id, heading_path, text) VALUES(?,?,?,?)`,
+					cid, it.ID, ch.HeadingPath, ch.Text)
 			}
 		}
 		// Atom links & source_ref.
@@ -494,7 +540,7 @@ func (s *Store) GetItem(id string) (*Item, bool) {
 }
 
 func (s *Store) getItemLocked(id string, includeDeleted bool) (*Item, bool) {
-	q := `SELECT id, kind, path, scope, entity, title, body, summary, properties_json,
+	q := `SELECT id, kind, workspace, path, scope, entity, title, body, summary, properties_json,
 		tags_json, links_json, lang, importance, pinned, status, source, source_ref,
 		supersedes, caption, ocr, mime, sha256, device_id, created_at, updated_at,
 		hlc, base_hlc, deleted_at, expires_at, hit_count, last_hit_at
@@ -524,7 +570,7 @@ func (s *Store) GetItemByRef(ref string) (*Item, bool) {
 	clean := normalizePath(ref)
 	noExt := strings.TrimSuffix(clean, ".md")
 	row := s.db.QueryRow(`
-		SELECT id, kind, path, scope, entity, title, body, summary, properties_json,
+		SELECT id, kind, workspace, path, scope, entity, title, body, summary, properties_json,
 			tags_json, links_json, lang, importance, pinned, status, source, source_ref,
 			supersedes, caption, ocr, mime, sha256, device_id, created_at, updated_at,
 			hlc, base_hlc, deleted_at, expires_at, hit_count, last_hit_at
@@ -555,6 +601,13 @@ func (s *Store) ListItems(f ListFilter) []*Item {
 	}
 	if f.OnlyNotes {
 		conds = append(conds, "kind IN ('note','daily','doc','journal')")
+	}
+	if f.OnlyArtifacts {
+		conds = append(conds, "kind = 'artifact'")
+	}
+	if f.Workspace != "" {
+		conds = append(conds, "workspace = ?")
+		args = append(args, NormalizeWorkspaceSlug(f.Workspace))
 	}
 	if len(f.Kinds) > 0 {
 		ph := make([]string, len(f.Kinds))
@@ -596,7 +649,7 @@ func (s *Store) ListItems(f ListFilter) []*Item {
 	if limit <= 0 {
 		limit = 500
 	}
-	q := `SELECT id, kind, path, scope, entity, title, body, summary, properties_json,
+	q := `SELECT id, kind, workspace, path, scope, entity, title, body, summary, properties_json,
 		tags_json, links_json, lang, importance, pinned, status, source, source_ref,
 		supersedes, caption, ocr, mime, sha256, device_id, created_at, updated_at,
 		hlc, base_hlc, deleted_at, expires_at, hit_count, last_hit_at
@@ -1007,6 +1060,7 @@ func (s *Store) putHandoffLocked(h *Handoff, emitEvent bool) error {
 	if h.ID == "" {
 		h.ID = hlc.NewID()
 	}
+	h.Workspace = NormalizeWorkspaceSlug(h.Workspace)
 	if h.Scope == "" {
 		h.Scope = "shared"
 	}
@@ -1031,9 +1085,9 @@ func (s *Store) putHandoffLocked(h *Handoff, emitEvent bool) error {
 	}
 	defer tx.Rollback()
 	if _, err := tx.Exec(`
-		INSERT OR REPLACE INTO handoffs(id, scope, device_id, goal, done, next_step, blockers, refs_json, created_at, hlc)
-		VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		h.ID, h.Scope, h.DeviceID, h.Goal, h.Done, h.NextStep, h.Blockers, string(refsJSON), h.CreatedAt, h.HLC); err != nil {
+		INSERT OR REPLACE INTO handoffs(id, workspace, scope, device_id, goal, done, next_step, blockers, refs_json, created_at, hlc)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		h.ID, h.Workspace, h.Scope, h.DeviceID, h.Goal, h.Done, h.NextStep, h.Blockers, string(refsJSON), h.CreatedAt, h.HLC); err != nil {
 		return err
 	}
 	if emitEvent {
@@ -1048,18 +1102,31 @@ func (s *Store) putHandoffLocked(h *Handoff, emitEvent bool) error {
 
 // LatestHandoff returns the most recent handoff (optionally filtered by scope).
 func (s *Store) LatestHandoff(scope string) (*Handoff, bool) {
+	return s.LatestHandoffInWorkspace("", scope)
+}
+
+// LatestHandoffInWorkspace returns the most recent handoff optionally filtered by workspace and scope.
+func (s *Store) LatestHandoffInWorkspace(workspace, scope string) (*Handoff, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	q := `SELECT id, scope, device_id, goal, done, next_step, blockers, refs_json, created_at, hlc FROM handoffs`
+	q := `SELECT id, workspace, scope, device_id, goal, done, next_step, blockers, refs_json, created_at, hlc FROM handoffs`
+	var conds []string
 	var args []any
+	if workspace != "" {
+		conds = append(conds, "workspace = ?")
+		args = append(args, NormalizeWorkspaceSlug(workspace))
+	}
 	if scope != "" {
-		q += ` WHERE scope = ?`
+		conds = append(conds, "scope = ?")
 		args = append(args, scope)
+	}
+	if len(conds) > 0 {
+		q += " WHERE " + strings.Join(conds, " AND ")
 	}
 	q += ` ORDER BY hlc DESC LIMIT 1`
 	var h Handoff
 	var refsJSON string
-	if err := s.db.QueryRow(q, args...).Scan(&h.ID, &h.Scope, &h.DeviceID, &h.Goal, &h.Done, &h.NextStep, &h.Blockers, &refsJSON, &h.CreatedAt, &h.HLC); err != nil {
+	if err := s.db.QueryRow(q, args...).Scan(&h.ID, &h.Workspace, &h.Scope, &h.DeviceID, &h.Goal, &h.Done, &h.NextStep, &h.Blockers, &refsJSON, &h.CreatedAt, &h.HLC); err != nil {
 		return nil, false
 	}
 	_ = json.Unmarshal([]byte(refsJSON), &h.Refs)
@@ -1171,7 +1238,9 @@ func (s *Store) Stats() Stats {
 	if fi, err := os.Stat(s.path); err == nil {
 		st.FileSize = fi.Size()
 	}
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM workspaces`).Scan(&st.Workspaces)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM items WHERE status != 'deleted' AND deleted_at = 0 AND kind IN ('note','daily','doc','journal')`).Scan(&st.Notes)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM items WHERE status != 'deleted' AND deleted_at = 0 AND kind = 'artifact'`).Scan(&st.Artifacts)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM items WHERE status != 'deleted' AND deleted_at = 0 AND kind IN ('fact','decision','preferensi','episode','skill','asset')`).Scan(&st.Atoms)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM items WHERE status = 'deleted' OR deleted_at > 0`).Scan(&st.Deleted)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM chunks`).Scan(&st.Chunks)
@@ -1230,7 +1299,7 @@ func scanItem(sc interface{ Scan(...any) error }) (*Item, error) {
 	var propsJSON, tagsJSON, linksJSON string
 	var pinned int
 	err := sc.Scan(
-		&it.ID, &it.Kind, &it.Path, &it.Scope, &it.Entity, &it.Title, &it.Body, &it.Summary,
+		&it.ID, &it.Kind, &it.Workspace, &it.Path, &it.Scope, &it.Entity, &it.Title, &it.Body, &it.Summary,
 		&propsJSON, &tagsJSON, &linksJSON, &it.Lang, &it.Importance, &pinned, &it.Status,
 		&it.Source, &it.SourceRef, &it.Supersedes, &it.Caption, &it.OCR, &it.MIME, &it.SHA256,
 		&it.DeviceID, &it.CreatedAt, &it.UpdatedAt, &it.HLC, &it.BaseHLC, &it.DeletedAt,

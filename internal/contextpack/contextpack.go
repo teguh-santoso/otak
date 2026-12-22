@@ -112,6 +112,7 @@ func FindDuplicates(s *store.Store, candidate *store.Item) []DupMatch {
 // PackOpts bounds the token budget for briefing/context responses.
 type PackOpts struct {
 	BudgetTokens int
+	Workspace    string
 	Scope        string
 	Task         string
 	DeviceID     string
@@ -146,15 +147,24 @@ func PackBriefing(s *store.Store, opts PackOpts) string {
 	if opts.EmbName != "" {
 		mode = opts.EmbName
 	}
-	head := fmt.Sprintf("OTAK v2 · %d note · %d atom · %s · budget %dtok", st.Notes, st.Atoms, mode, budget)
+	head := fmt.Sprintf("OTAK v2 · %d ws · %d note · %d artifak · %d atom · %s · budget %dtok", st.Workspaces, st.Notes, st.Artifacts, st.Atoms, mode, budget)
+	if opts.Workspace != "" {
+		head += " · ws=" + store.NormalizeWorkspaceSlug(opts.Workspace)
+	}
 	if opts.Conflicts > 0 {
 		head += fmt.Sprintf(" · %d konflik!", opts.Conflicts)
 	}
 	write(head)
-	write("tools: brain_context(task) · brain_search(q) · brain_read(ref,section) · brain_write · brain_handoff · note_write")
+	write("tools: brain_context(task,ws) · brain_search(q,ws) · brain_read(ref,section) · artifact_save · artifact_read · workspace_manage · brain_handoff")
+
+	if opts.Workspace != "" {
+		if ws, ok := s.GetWorkspace(opts.Workspace); ok && ws.Instructions != "" {
+			write(fmt.Sprintf("\n[WORKSPACE %s] %s", ws.Slug, oneLine(ws.Instructions)))
+		}
+	}
 
 	// L0: Latest Handoff (if any) so Hermes resumes smoothly across devices.
-	if ho, ok := s.LatestHandoff(opts.Scope); ok {
+	if ho, ok := s.LatestHandoffInWorkspace(opts.Workspace, opts.Scope); ok {
 		write(fmt.Sprintf("\n[HANDOFF %s @%s] goal: %s | done: %s | next: %s",
 			time.Unix(ho.CreatedAt, 0).UTC().Format("01-02 15:04"), ho.DeviceID,
 			oneLine(ho.Goal), oneLine(ho.Done), oneLine(ho.NextStep)))
@@ -163,6 +173,7 @@ func PackBriefing(s *store.Store, opts PackOpts) string {
 	// L0/L1: Pinned & high-importance atoms first.
 	atoms := s.ListItems(store.ListFilter{
 		OnlyAtoms: true,
+		Workspace: opts.Workspace,
 		Scope:     opts.Scope,
 		Limit:     80,
 		OrderBy:   "importance",
@@ -185,8 +196,23 @@ func PackBriefing(s *store.Store, opts PackOpts) string {
 		}
 	}
 
+	// Compact recent artifacts list (pointers only — never dump full file contents!).
+	arts := s.ListItems(store.ListFilter{OnlyArtifacts: true, Workspace: opts.Workspace, Limit: 8, OrderBy: "updated"})
+	if len(arts) > 0 && used < budget-60 {
+		write("\n[ARTIFAK TERBARU]")
+		for _, a := range arts {
+			line := fmt.Sprintf("- [%s] %s (%s)", a.ID, a.Path, a.MIME)
+			if a.Caption != "" {
+				line += " :: " + clip(oneLine(a.Caption), 80)
+			}
+			if !write(line) {
+				break
+			}
+		}
+	}
+
 	// L2: Compact recent note directory (skeleton pointers only, never full dumps!).
-	notes := s.ListItems(store.ListFilter{OnlyNotes: true, Limit: 12, OrderBy: "updated"})
+	notes := s.ListItems(store.ListFilter{OnlyNotes: true, Workspace: opts.Workspace, Limit: 12, OrderBy: "updated"})
 	if len(notes) > 0 && used < budget-60 {
 		write("\n[CATATAN TERBARU]")
 		for _, n := range notes {
@@ -229,10 +255,20 @@ func PackContext(s *store.Store, opts PackOpts) string {
 		return true
 	}
 
-	write(fmt.Sprintf("OTAK context · task=%q · budget=%dtok", clip(opts.Task, 60), budget))
+	head := fmt.Sprintf("OTAK context · task=%q · budget=%dtok", clip(opts.Task, 60), budget)
+	if opts.Workspace != "" {
+		head += " · ws=" + store.NormalizeWorkspaceSlug(opts.Workspace)
+	}
+	write(head)
+
+	if opts.Workspace != "" {
+		if ws, ok := s.GetWorkspace(opts.Workspace); ok && ws.Instructions != "" {
+			write(fmt.Sprintf("\n[WORKSPACE %s] %s", ws.Slug, oneLine(ws.Instructions)))
+		}
+	}
 
 	// L0: Active pinned rules (reserve ~25% of budget).
-	pinned := s.ListItems(store.ListFilter{OnlyAtoms: true, PinnedOnly: true, Scope: opts.Scope, Limit: 8})
+	pinned := s.ListItems(store.ListFilter{OnlyAtoms: true, PinnedOnly: true, Workspace: opts.Workspace, Scope: opts.Scope, Limit: 8})
 	if len(pinned) > 0 {
 		write("\n[ATURAN INTI]")
 		pinCap := budget / 4
@@ -246,13 +282,14 @@ func PackContext(s *store.Store, opts PackOpts) string {
 	}
 
 	// L0: Latest handoff if budget allows.
-	if ho, ok := s.LatestHandoff(opts.Scope); ok {
+	if ho, ok := s.LatestHandoffInWorkspace(opts.Workspace, opts.Scope); ok {
 		write(fmt.Sprintf("\n[HANDOFF] goal: %s | next: %s", oneLine(ho.Goal), oneLine(ho.NextStep)))
 	}
 
 	// L1: Relevant atomic memories.
 	atomRes := search.Search(s, search.Query{
 		Text:      opts.Task,
+		Workspace: opts.Workspace,
 		Scope:     opts.Scope,
 		OnlyAtoms: true,
 		Limit:     8,
@@ -273,9 +310,37 @@ func PackContext(s *store.Store, opts PackOpts) string {
 		}
 	}
 
+	// L2: Relevant artifacts (pointer + caption only; use artifact_read for content).
+	artRes := search.Search(s, search.Query{
+		Text:          opts.Task,
+		Workspace:     opts.Workspace,
+		OnlyArtifacts: true,
+		Limit:         5,
+		Vector:        opts.QueryVec,
+		VectorKey:     opts.QueryVecKey,
+		DeviceID:      opts.DeviceID,
+	})
+	if len(artRes.Hits) > 0 && used < budget-60 {
+		write("\n[ARTIFAK RELEVAN — gunakan artifact_read(ref) untuk isi]")
+		for _, h := range artRes.Hits {
+			it := h.Item
+			line := fmt.Sprintf("- [%s] %s (%s)", it.ID, it.Path, it.MIME)
+			if it.Caption != "" {
+				line += " :: " + clip(oneLine(it.Caption), 100)
+			} else if h.Snippet != "" {
+				line += " :: " + clip(oneLine(h.Snippet), 100)
+			}
+			if !write(line) {
+				break
+			}
+			usedIDs = append(usedIDs, it.ID)
+		}
+	}
+
 	// L2: Relevant note skeletons (outline + best section + 1-hop backlink pointer).
 	noteRes := search.Search(s, search.Query{
 		Text:      opts.Task,
+		Workspace: opts.Workspace,
 		OnlyNotes: true,
 		Limit:     5,
 		Vector:    opts.QueryVec,

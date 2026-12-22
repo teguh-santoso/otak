@@ -187,10 +187,18 @@ func (b *Brain) UpdateAtom(ctx context.Context, oldID string, mutate func(*store
 	}, nil
 }
 
-// WriteNote creates, replaces, or appends to a long-form Markdown note.
+// WriteNote creates, replaces, or appends to a long-form Markdown note in the default workspace.
 func (b *Brain) WriteNote(ctx context.Context, path, title, body, kind string, appendMode bool, tags []string) (WriteResult, error) {
+	return b.WriteNoteInWorkspace(ctx, "default", path, title, body, kind, appendMode, tags)
+}
+
+// WriteNoteInWorkspace creates, replaces, or appends to a Markdown note inside workspace.
+func (b *Brain) WriteNoteInWorkspace(ctx context.Context, workspace, path, title, body, kind string, appendMode bool, tags []string) (WriteResult, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+
+	ws := store.NormalizeWorkspaceSlug(workspace)
+	_ = b.store.EnsureWorkspace(ws)
 
 	if kind == "" {
 		kind = store.KindNote
@@ -214,7 +222,7 @@ func (b *Brain) WriteNote(ctx context.Context, path, title, body, kind string, a
 
 	var existing *store.Item
 	if path != "" {
-		if it, ok := b.store.GetItemByRef(path); ok && store.IsNoteKind(it.Kind) {
+		if it, ok := b.store.GetItemByRefInWorkspace(ws, path); ok && store.IsNoteKind(it.Kind) {
 			existing = it
 		}
 	}
@@ -246,6 +254,7 @@ func (b *Brain) WriteNote(ctx context.Context, path, title, body, kind string, a
 		}
 		it = &store.Item{
 			Kind:       kind,
+			Workspace:  ws,
 			Path:       path,
 			Scope:      "shared",
 			Title:      title,

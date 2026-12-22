@@ -18,9 +18,15 @@
           <span class="brand-badge" id="versionBadge">v2</span>
         </div>
         <div class="brand-actions">
-          <button class="icon-btn" id="btnTheme" title="Ganti tema">◐</button>
-          <button class="icon-btn" id="btnGraph" title="Graph View">⌘</button>
+          <button class="icon-btn" id="btnTheme" title="Ganti tema" aria-label="Ganti tema">☀</button>
+          <button class="icon-btn" id="btnGraph" title="Graph View" aria-label="Graph View">⌘</button>
         </div>
+      </div>
+
+      <div class="ws-bar">
+        <select id="wsSelect" class="ws-select" title="Pilih workspace Hermes"></select>
+        <button class="ghost-btn" id="btnNewWS" title="Workspace baru">+</button>
+        <a class="ghost-btn" id="btnWsZip" href="/api/workspace/default/zip" title="Download workspace sebagai ZIP">ZIP</a>
       </div>
 
       <div class="quick-actions">
@@ -31,6 +37,7 @@
 
       <nav class="tabs" id="sidebarTabs">
         <button class="tab active" data-tab="notes">Catatan</button>
+        <button class="tab" data-tab="artifacts">Artifak</button>
         <button class="tab" data-tab="search">Cari</button>
         <button class="tab" data-tab="memory">Memori</button>
         <button class="tab" data-tab="tasks">Tugas</button>
@@ -46,15 +53,17 @@
         <div class="topbar-left">
           <button class="icon-btn mobile-only" id="btnMenu">☰</button>
           <input id="notePath" class="path-input" placeholder="folder/catatan.md" />
+          <span id="itemKindBadge" class="kind-badge hidden"></span>
         </div>
         <div class="topbar-right">
           <span id="saveState" class="save-state">Siap</span>
           <div class="seg-group">
-            <button class="seg active" data-mode="edit">Edit</button>
-            <button class="seg" data-mode="split">Split</button>
+            <button class="seg" data-mode="edit">Edit</button>
+            <button class="seg active" data-mode="split">Split</button>
             <button class="seg" data-mode="preview">Baca</button>
           </div>
-          <label class="ghost-btn file-btn" title="Upload lampiran">
+          <a class="icon-btn hidden" id="btnDownloadRaw" title="Download file mentah" aria-label="Download">⬇</a>
+          <label class="icon-btn file-btn" title="Upload lampiran" aria-label="Upload lampiran">
             📎<input type="file" id="fileUpload" hidden />
           </label>
           <button class="ghost-btn" id="btnSave" title="Simpan (Ctrl+S)">Simpan</button>
@@ -63,12 +72,12 @@
       </header>
 
       <div class="title-row">
-        <input id="noteTitle" class="title-input" placeholder="Judul catatan…" />
+        <input id="noteTitle" class="title-input" placeholder="Judul catatan atau artifak…" />
       </div>
 
       <div class="workspace mode-split" id="workspace">
         <div class="editor-wrap">
-          <textarea id="noteBody" spellcheck="false" placeholder="Tulis Markdown di sini… Gunakan [[wikilink]], #tag, dan - [ ] tugas."></textarea>
+          <textarea id="noteBody" spellcheck="false" placeholder="Tulis Markdown atau isi artifak di sini… Gunakan [[wikilink]], #tag, dan - [ ] tugas."></textarea>
           <div id="wikiPopup" class="wiki-popup hidden"></div>
         </div>
         <article id="notePreview" class="preview"></article>
@@ -83,6 +92,10 @@
       <section>
         <h3>Backlinks</h3>
         <div id="backlinksList" class="meta-list empty-note">Belum ada tautan masuk</div>
+      </section>
+      <section>
+        <h3>Riwayat Revisi</h3>
+        <div id="revList" class="meta-list empty-note">Belum ada revisi</div>
       </section>
       <section>
         <h3>Ekstrak ke Memori AI</h3>
@@ -104,10 +117,27 @@
     </aside>
   </div>
 
+  <!-- Workspace Modal -->
+  <div id="wsModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <strong>Buat / Edit Workspace Hermes</strong>
+        <button class="ghost-btn" id="btnCloseWS">Tutup</button>
+      </div>
+      <form id="wsForm" class="mini-form">
+        <input id="wsSlug" placeholder="slug (mis. riset-llm)" required />
+        <input id="wsName" placeholder="Nama tampilan (mis. Riset LLM)" />
+        <input id="wsDesc" placeholder="Deskripsi singkat" />
+        <textarea id="wsInstr" rows="3" placeholder="Instruksi/konvensi khusus untuk Hermes di workspace ini…"></textarea>
+        <button class="primary-btn" type="submit">Simpan Workspace</button>
+      </form>
+    </div>
+  </div>
+
   <!-- Quick Switcher Modal -->
   <div id="quickModal" class="modal hidden">
     <div class="modal-card">
-      <input id="quickInput" class="quick-input" placeholder="Cari catatan atau memori… (Esc untuk tutup)" />
+      <input id="quickInput" class="quick-input" placeholder="Cari catatan, artifak, atau memori… (Esc untuk tutup)" />
       <div id="quickResults" class="quick-results"></div>
     </div>
   </div>

@@ -30,6 +30,9 @@ const (
 	KindDaily   = "daily"
 	KindDoc     = "doc"
 	KindJournal = "journal"
+
+	// Workspace deliverable kind (code, HTML/SVG, JSON/CSV, reports, binary files).
+	KindArtifact = "artifact"
 )
 
 // Limits for atomic memories (keep AI context crisp and clean).
@@ -45,10 +48,11 @@ const (
 
 // Event operations in the append-only HLC sync log.
 const (
-	OpItemUpsert = "item_upsert"
-	OpItemDelete = "item_delete"
-	OpHandoff    = "handoff"
-	OpMetaSet    = "meta_set"
+	OpItemUpsert      = "item_upsert"
+	OpItemDelete      = "item_delete"
+	OpHandoff         = "handoff"
+	OpMetaSet         = "meta_set"
+	OpWorkspaceUpsert = "workspace_upsert"
 )
 
 // Common store errors.
@@ -79,8 +83,29 @@ func IsNoteKind(k string) bool {
 	}
 }
 
+// IsArtifactKind reports whether k is a workspace artifact deliverable.
+func IsArtifactKind(k string) bool { return k == KindArtifact }
+
 // IsValidKind reports whether k is recognized.
-func IsValidKind(k string) bool { return IsAtomKind(k) || IsNoteKind(k) }
+func IsValidKind(k string) bool { return IsAtomKind(k) || IsNoteKind(k) || IsArtifactKind(k) }
+
+// Workspace represents a named project workspace for Hermes (grouping notes,
+// versioned artifacts, memories, tasks, and session handoffs).
+type Workspace struct {
+	Slug         string `json:"slug"`
+	Name         string `json:"name"`
+	Description  string `json:"description,omitempty"`
+	Instructions string `json:"instructions,omitempty"`
+	Status       string `json:"status"` // active | archived
+	DeviceID     string `json:"device_id"`
+	CreatedAt    int64  `json:"created_at"`
+	UpdatedAt    int64  `json:"updated_at"`
+	HLC          string `json:"hlc"`
+	// Computed counts for UI/CLI listing
+	Notes     int `json:"notes,omitempty"`
+	Artifacts int `json:"artifacts,omitempty"`
+	Atoms     int `json:"atoms,omitempty"`
+}
 
 // VaultMeta holds vault-level identity and sync metadata (never secrets!).
 type VaultMeta struct {
@@ -97,11 +122,12 @@ type VaultMeta struct {
 type Item struct {
 	ID         string         `json:"id"`
 	Kind       string         `json:"kind"`
-	Path       string         `json:"path,omitempty"`       // virtual folder path for notes (e.g. "kerja/otak.md")
+	Workspace  string         `json:"workspace"`            // project workspace slug (default "default")
+	Path       string         `json:"path,omitempty"`       // virtual folder path for notes/artifacts
 	Scope      string         `json:"scope"`                // shared, hermes, device:<name>, ...
 	Entity     string         `json:"entity,omitempty"`     // e.g. proyek:otak, user
 	Title      string         `json:"title"`
-	Body       string         `json:"body"`                 // full Markdown (notes) or concise body (atoms)
+	Body       string         `json:"body"`                 // full Markdown/text content or concise body
 	Summary    string         `json:"summary,omitempty"`    // TL;DR for L2 progressive disclosure
 	Properties map[string]any `json:"properties,omitempty"` // YAML frontmatter / extra fields
 	Tags       []string       `json:"tags,omitempty"`
@@ -113,7 +139,7 @@ type Item struct {
 	Source     string         `json:"source,omitempty"`     // session/agent origin
 	SourceRef  string         `json:"source_ref,omitempty"` // source note id/path
 	Supersedes string         `json:"supersedes,omitempty"`
-	// Asset-specific fields
+	// Asset / Artifact fields
 	Caption string `json:"caption,omitempty"`
 	OCR     string `json:"ocr,omitempty"`
 	MIME    string `json:"mime,omitempty"`
@@ -134,7 +160,10 @@ type Item struct {
 // with short actionable error messages.
 func (it *Item) Validate() error {
 	if !IsValidKind(it.Kind) {
-		return fmt.Errorf("kind tidak dikenal %q (atom: fact, decision, preferensi, episode, skill, asset; note: note, daily, doc, journal)", it.Kind)
+		return fmt.Errorf("kind tidak dikenal %q (atom: fact, decision, preferensi, episode, skill, asset; note: note, daily, doc, journal; artifact)", it.Kind)
+	}
+	if strings.TrimSpace(it.Workspace) == "" {
+		it.Workspace = "default"
 	}
 	if strings.TrimSpace(it.Title) == "" {
 		return fmt.Errorf("title wajib diisi")
@@ -246,6 +275,7 @@ type BlobInfo struct {
 // Handoff captures session state so Hermes on another device can continue seamlessly.
 type Handoff struct {
 	ID        string   `json:"id"`
+	Workspace string   `json:"workspace,omitempty"`
 	Scope     string   `json:"scope"`
 	DeviceID  string   `json:"device_id"`
 	Goal      string   `json:"goal"`
@@ -298,12 +328,12 @@ type Conflict struct {
 
 // GraphNode and GraphEdge power the Web UI interactive graph view.
 type GraphNode struct {
-	ID    string `json:"id"`
-	Title string `json:"title"`
-	Path  string `json:"path,omitempty"`
-	Kind  string `json:"kind"`
-	IsAtom bool  `json:"is_atom"`
-	Links int    `json:"links"`
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Path   string `json:"path,omitempty"`
+	Kind   string `json:"kind"`
+	IsAtom bool   `json:"is_atom"`
+	Links  int    `json:"links"`
 }
 
 type GraphEdge struct {
@@ -322,7 +352,9 @@ type Stats struct {
 	Path          string    `json:"path"`
 	FileSize      int64     `json:"file_size"`
 	Meta          VaultMeta `json:"meta"`
+	Workspaces    int       `json:"workspaces"`
 	Notes         int       `json:"notes"`
+	Artifacts     int       `json:"artifacts"`
 	Atoms         int       `json:"atoms"`
 	Deleted       int       `json:"deleted"`
 	Chunks        int       `json:"chunks"`
@@ -339,16 +371,18 @@ type Stats struct {
 
 // ListFilter filters items in ListItems.
 type ListFilter struct {
-	Kinds      []string // empty = all active
-	OnlyAtoms  bool
-	OnlyNotes  bool
-	Scope      string
-	Entity     string
-	PathPrefix string
-	Tag        string
-	PinnedOnly bool
-	Limit      int
-	OrderBy    string // updated | created | title | importance
+	Kinds         []string // empty = all active
+	OnlyAtoms     bool
+	OnlyNotes     bool
+	OnlyArtifacts bool
+	Workspace     string
+	Scope         string
+	Entity        string
+	PathPrefix    string
+	Tag           string
+	PinnedOnly    bool
+	Limit         int
+	OrderBy       string // updated | created | title | importance
 }
 
 // FTSHit is a raw full-text search hit from SQLite FTS5.

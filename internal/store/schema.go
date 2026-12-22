@@ -6,9 +6,22 @@ CREATE TABLE IF NOT EXISTS vault_meta (
 	value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS workspaces (
+	slug         TEXT PRIMARY KEY,
+	name         TEXT NOT NULL,
+	description  TEXT NOT NULL DEFAULT '',
+	instructions TEXT NOT NULL DEFAULT '',
+	status       TEXT NOT NULL DEFAULT 'active',
+	device_id    TEXT NOT NULL DEFAULT 'local',
+	created_at   INTEGER NOT NULL,
+	updated_at   INTEGER NOT NULL,
+	hlc          TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS items (
 	id              TEXT PRIMARY KEY,
 	kind            TEXT NOT NULL,
+	workspace       TEXT NOT NULL DEFAULT 'default',
 	path            TEXT NOT NULL DEFAULT '',
 	scope           TEXT NOT NULL DEFAULT 'shared',
 	entity          TEXT NOT NULL DEFAULT '',
@@ -155,6 +168,7 @@ CREATE INDEX IF NOT EXISTS idx_revisions_item ON revisions(item_id, hlc);
 
 CREATE TABLE IF NOT EXISTS handoffs (
 	id         TEXT PRIMARY KEY,
+	workspace  TEXT NOT NULL DEFAULT 'default',
 	scope      TEXT NOT NULL DEFAULT 'shared',
 	device_id  TEXT NOT NULL,
 	goal       TEXT NOT NULL,

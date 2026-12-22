@@ -13,18 +13,20 @@ const rrfK = 60.0
 
 // Query describes a hybrid search request across both atoms and note chunks.
 type Query struct {
-	Text      string
-	Scope     string
-	Kind      string   // single kind filter
-	OnlyAtoms bool
-	OnlyNotes bool
-	Tags      []string
-	Entity    string
-	Limit     int
-	Vector    []float32
-	VectorKey string
-	DeviceID  string // local device ID for gentle device-scope boost
-	Now       int64
+	Text          string
+	Workspace     string
+	Scope         string
+	Kind          string // single kind filter
+	OnlyAtoms     bool
+	OnlyNotes     bool
+	OnlyArtifacts bool
+	Tags          []string
+	Entity        string
+	Limit         int
+	Vector        []float32
+	VectorKey     string
+	DeviceID      string // local device ID for gentle device-scope boost
+	Now           int64
 }
 
 // Hit is one ranked search result (either an atom or a note with best section).
@@ -60,14 +62,24 @@ func Search(s *store.Store, q Query) Result {
 		now = time.Now().Unix()
 	}
 
+	normWS := ""
+	if q.Workspace != "" {
+		normWS = store.NormalizeWorkspaceSlug(q.Workspace)
+	}
 	accept := func(it *store.Item) bool {
 		if it == nil || it.Status == "deleted" || it.DeletedAt > 0 {
+			return false
+		}
+		if normWS != "" && it.Workspace != normWS {
 			return false
 		}
 		if q.OnlyAtoms && !store.IsAtomKind(it.Kind) {
 			return false
 		}
 		if q.OnlyNotes && !store.IsNoteKind(it.Kind) {
+			return false
+		}
+		if q.OnlyArtifacts && !store.IsArtifactKind(it.Kind) {
 			return false
 		}
 		if q.Kind != "" && it.Kind != q.Kind {
@@ -88,12 +100,14 @@ func Search(s *store.Store, q Query) Result {
 	// Empty query: filtered listing ordered by importance/recency.
 	if strings.TrimSpace(q.Text) == "" && len(q.Vector) == 0 {
 		items := s.ListItems(store.ListFilter{
-			OnlyAtoms: q.OnlyAtoms,
-			OnlyNotes: q.OnlyNotes,
-			Scope:     q.Scope,
-			Entity:    q.Entity,
-			Limit:     limit * 3,
-			OrderBy:   "importance",
+			OnlyAtoms:     q.OnlyAtoms,
+			OnlyNotes:     q.OnlyNotes,
+			OnlyArtifacts: q.OnlyArtifacts,
+			Workspace:     normWS,
+			Scope:         q.Scope,
+			Entity:        q.Entity,
+			Limit:         limit * 3,
+			OrderBy:       "importance",
 		})
 		var hits []Hit
 		for _, it := range items {

@@ -163,6 +163,37 @@ func Server(b *brain.Brain, cfg *Config, version string) http.Handler {
 		writeJSON(w, http.StatusOK, map[string]any{"applied": applied, "conflicts": conflicts})
 	}))
 
+	mux.HandleFunc("GET /v1/sync/blobs", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"blobs": b.Store().ListBlobs()})
+	}))
+
+	mux.HandleFunc("GET /v1/sync/blobs/{sha}", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		sha := r.PathValue("sha")
+		data, info, err := b.Store().ReadBlob(sha)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"info": info, "data": data})
+	}))
+
+	mux.HandleFunc("PUT /v1/sync/blobs/{sha}", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		var pkt struct {
+			Info store.BlobInfo `json:"info"`
+			Data []byte         `json:"data"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&pkt); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		sha, err := b.Store().PutBlob("", pkt.Info.Name, pkt.Info.MIME, pkt.Info.Caption, pkt.Data)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"sha256": sha})
+	}))
+
 	mux.HandleFunc("POST /v1/pair/claim", func(w http.ResponseWriter, r *http.Request) {
 		if cfg == nil {
 			http.Error(w, `{"error":"pairing disabled"}`, http.StatusForbidden)

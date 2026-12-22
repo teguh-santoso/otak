@@ -49,6 +49,11 @@ func Run(args []string, version string) error {
 		return cmdHandoff(rest)
 	case "reembed":
 		return cmdReembed(rest)
+	// Hermes Workspace & Artifacts
+	case "workspace", "ws":
+		return cmdWorkspace(rest)
+	case "artifact", "artifacts", "art":
+		return cmdArtifact(rest)
 	// Obsidian replacement
 	case "ui":
 		return cmdUI(rest, version)
@@ -99,12 +104,16 @@ func Run(args []string, version string) error {
 }
 
 func usage(version string) string {
-	return `otak — pengganti Obsidian & memori persisten AI lintas perangkat (v` + version + `)
+	return `otak — workspace Hermes, pengganti Obsidian & memori persisten AI lintas perangkat (v` + version + `)
 
 File default: ~/.otak/data.otak  (ubah dengan --file atau env OTAK_FILE)
 
+Workspace Hermes & Artifak:
+  workspace list|create|info|export|import   kelola ruang kerja proyek Hermes
+  artifact  list|save|get|versions|restore   simpan/baca artifak berversi (teks/kode/HTML/biner)
+
 Obsidian & Catatan:
-  ui                       buka Web UI / PWA (editor Markdown, backlinks, graph, AI inspector)
+  ui                       buka Web UI / PWA (editor Markdown, artifak, backlinks, graph, AI inspector)
   note new|read|append     kelola catatan Markdown panjang
   daily                    buka / buat catatan harian hari ini
   tasks                    daftar checklist lintas catatan

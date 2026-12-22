@@ -74,7 +74,8 @@ func (s *Store) ApplyEvent(ev Event) (ApplyResult, error) {
 			// Detect concurrent edit: remote's base_hlc != local's hlc and local is active.
 			isConcurrent := local.Status != "deleted" && remote.DeviceID != local.DeviceID &&
 				ev.ParentHLC != local.HLC && local.BaseHLC != remote.HLC && local.Body != remote.Body
-			if IsNoteKind(remote.Kind) && isConcurrent {
+			isTextArtifact := IsArtifactKind(remote.Kind) && remote.SHA256 == ""
+			if (IsNoteKind(remote.Kind) || isTextArtifact) && isConcurrent {
 				baseBody := s.findRevisionBodyLocked(remote.ID, ev.ParentHLC)
 				if baseBody == "" && local.BaseHLC != "" {
 					baseBody = s.findRevisionBodyLocked(remote.ID, local.BaseHLC)
@@ -164,6 +165,17 @@ func (s *Store) ApplyEvent(ev Event) (ApplyResult, error) {
 			return res, err
 		}
 		if err := s.putHandoffLocked(&h, false); err != nil {
+			return res, err
+		}
+		s.recordEventOnlyLocked(ev)
+		res.Applied = true
+
+	case OpWorkspaceUpsert:
+		var ws Workspace
+		if err := json.Unmarshal(ev.Payload, &ws); err != nil {
+			return res, err
+		}
+		if err := s.putWorkspaceLocked(&ws, false); err != nil {
 			return res, err
 		}
 		s.recordEventOnlyLocked(ev)
