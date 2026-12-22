@@ -49,12 +49,47 @@ func Detect(ctx context.Context) Embedder {
 		return detectGoogle()
 	case "ollama":
 		return detectOllama(ctx)
+	case "openai", "openai-compat":
+		return detectOpenAI()
+	case "hub", "remote":
+		return detectHub()
 	default: // auto
+		if h := detectHub(); h != nil {
+			return h
+		}
+		if o := detectOpenAI(); o != nil {
+			return o
+		}
 		if g := detectGoogle(); g != nil {
 			return g
 		}
 		return detectOllama(ctx)
 	}
+}
+
+func detectOpenAI() Embedder {
+	base := firstEnv("OTAK_OPENAI_BASE", "OPENAI_BASE_URL")
+	key := firstEnv("OTAK_OPENAI_API_KEY", "OPENAI_API_KEY")
+	model := firstEnv("OTAK_EMBED_MODEL")
+	if base == "" && key == "" {
+		return nil
+	}
+	if base == "" {
+		base = "https://api.openai.com/v1"
+	}
+	if model == "" {
+		model = "text-embedding-3-small"
+	}
+	return newOpenAICompat("openai", base, key, model)
+}
+
+func detectHub() Embedder {
+	hubURL := firstEnv("OTAK_HUB_URL")
+	if hubURL == "" {
+		return nil
+	}
+	tok := firstEnv("OTAK_HUB_TOKEN")
+	return newOpenAICompat("hub", strings.TrimRight(hubURL, "/")+"/v1/embed", tok, "remote")
 }
 
 // detectGoogle builds the Google AI provider, or nil when no API key is set.

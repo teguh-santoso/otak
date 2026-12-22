@@ -3,149 +3,51 @@ package search
 import (
 	"math"
 	"sort"
+	"strings"
+	"time"
 
-	"otak/internal/format"
+	"otak/internal/store"
 )
 
-// BM25 parameters.
-const (
-	k1     = 1.2
-	bParam = 0.75
-)
-
-// Field weights: title and tags are the strongest signals, body carries the
-// bulk of the text but is weighted down so long bodies do not dominate.
-const (
-	wTitle   = 3.0
-	wBody    = 1.0
-	wTags    = 2.0
-	wCaption = 2.0
-	wOCR     = 1.0
-)
-
-// rrfK is the Reciprocal Rank Fusion constant.
 const rrfK = 60.0
 
-type doc struct {
-	rec *format.Record
-	len float64
-	tf  map[string]float64
-}
-
-// Engine is an in-memory hybrid index. It is not safe for concurrent use;
-// callers (the brain) serialise access.
-type Engine struct {
-	docs     map[string]*doc
-	postings map[string]map[string]float64 // term -> docID -> weighted tf
-	totalLen float64
-	n        int
-	vectors  map[string]map[string][]float32 // docID -> embedding key -> unit vector
-}
-
-// New returns an empty engine.
-func New() *Engine {
-	return &Engine{
-		docs:     map[string]*doc{},
-		postings: map[string]map[string]float64{},
-		vectors:  map[string]map[string][]float32{},
-	}
-}
-
-// Len returns the number of indexed documents.
-func (e *Engine) Len() int { return e.n }
-
-// Index adds or replaces a document.
-func (e *Engine) Index(rec *format.Record) {
-	e.Remove(rec.ID)
-
-	d := &doc{rec: rec, tf: map[string]float64{}}
-	add := func(tokens []string, w float64) {
-		for _, t := range tokens {
-			d.tf[t] += w
-			d.len += w
-		}
-	}
-	add(Tokenize(rec.Title), wTitle)
-	add(Tokenize(rec.Body), wBody)
-	add(tokensOf(rec.Tags, nil), wTags)
-	if rec.Caption != "" {
-		add(Tokenize(rec.Caption), wCaption)
-	}
-	if rec.OCR != "" {
-		add(Tokenize(rec.OCR), wOCR)
-	}
-
-	for term := range d.tf {
-		m := e.postings[term]
-		if m == nil {
-			m = map[string]float64{}
-			e.postings[term] = m
-		}
-		m[rec.ID] = d.tf[term]
-	}
-	e.docs[rec.ID] = d
-	e.n++
-	e.totalLen += d.len
-}
-
-// Remove drops a document from the index.
-func (e *Engine) Remove(id string) {
-	d, ok := e.docs[id]
-	if !ok {
-		return
-	}
-	for term := range d.tf {
-		m := e.postings[term]
-		if m == nil {
-			continue
-		}
-		delete(m, id)
-		if len(m) == 0 {
-			delete(e.postings, term)
-		}
-	}
-	delete(e.docs, id)
-	e.n--
-	e.totalLen -= d.len
-	if e.n <= 0 {
-		e.totalLen = 0
-	}
-	delete(e.vectors, id)
-}
-
-// SetVector stores a unit-length embedding under a document.
-func (e *Engine) SetVector(id, key string, vec []float32) {
-	if _, ok := e.docs[id]; !ok {
-		return
-	}
-	if e.vectors[id] == nil {
-		e.vectors[id] = map[string][]float32{}
-	}
-	e.vectors[id][key] = vec
-}
-
-// Query describes one search request.
+// Query describes a hybrid search request across both atoms and note chunks.
 type Query struct {
 	Text      string
 	Scope     string
-	Type      string
+	Kind      string   // single kind filter
+	OnlyAtoms bool
+	OnlyNotes bool
 	Tags      []string
+	Entity    string
 	Limit     int
-	Vector    []float32 // pre-computed query embedding; nil = lexical only
+	Vector    []float32
 	VectorKey string
+	DeviceID  string // local device ID for gentle device-scope boost
+	Now       int64
 }
 
-// Hit is one ranked result.
+// Hit is one ranked search result (either an atom or a note with best section).
 type Hit struct {
-	Record  *format.Record
-	Score   float64
-	Lexical float64
-	Vector  float64
+	Item        *store.Item
+	Score       float64
+	Lexical     float64
+	Vector      float64
+	BestSection string // heading path for notes
+	Snippet     string // best matching excerpt
 }
 
-// Search runs BM25 and cosine (when a query vector is supplied) and fuses both
-// rankings with Reciprocal Rank Fusion.
-func (e *Engine) Search(q Query) []Hit {
+// Result contains ranked hits plus optional spelling/tag suggestions when hits are sparse.
+type Result struct {
+	Hits        []Hit
+	Suggestions []string
+	Notes       []string
+}
+
+// Search executes hybrid retrieval backed by the Store's SQLite FTS5 index,
+// fuzzy typo fallback, multi-vector cosine similarity, RRF fusion, and
+// small-model friendly scoring boosts (recency decay, importance, pinned, graph).
+func Search(s *store.Store, q Query) Result {
 	limit := q.Limit
 	if limit <= 0 {
 		limit = 5
@@ -153,79 +55,337 @@ func (e *Engine) Search(q Query) []Hit {
 	if limit > 100 {
 		limit = 100
 	}
-	accept := func(rec *format.Record) bool {
-		if q.Scope != "" && rec.Scope != q.Scope {
+	now := q.Now
+	if now == 0 {
+		now = time.Now().Unix()
+	}
+
+	accept := func(it *store.Item) bool {
+		if it == nil || it.Status == "deleted" || it.DeletedAt > 0 {
 			return false
 		}
-		if q.Type != "" && rec.Type != q.Type {
+		if q.OnlyAtoms && !store.IsAtomKind(it.Kind) {
 			return false
 		}
-		if len(q.Tags) > 0 && !anyTag(rec.Tags, q.Tags) {
+		if q.OnlyNotes && !store.IsNoteKind(it.Kind) {
+			return false
+		}
+		if q.Kind != "" && it.Kind != q.Kind {
+			return false
+		}
+		if q.Scope != "" && it.Scope != q.Scope {
+			return false
+		}
+		if q.Entity != "" && !strings.EqualFold(it.Entity, q.Entity) {
+			return false
+		}
+		if len(q.Tags) > 0 && !anyTag(it.Tags, q.Tags) {
 			return false
 		}
 		return true
 	}
 
-	// No text and no vector: behave like a filtered listing (newest first).
-	if q.Text == "" && len(q.Vector) == 0 {
-		return e.list(accept, limit)
+	// Empty query: filtered listing ordered by importance/recency.
+	if strings.TrimSpace(q.Text) == "" && len(q.Vector) == 0 {
+		items := s.ListItems(store.ListFilter{
+			OnlyAtoms: q.OnlyAtoms,
+			OnlyNotes: q.OnlyNotes,
+			Scope:     q.Scope,
+			Entity:    q.Entity,
+			Limit:     limit * 3,
+			OrderBy:   "importance",
+		})
+		var hits []Hit
+		for _, it := range items {
+			if !accept(it) {
+				continue
+			}
+			hits = append(hits, Hit{Item: it, Snippet: snippetFor(it)})
+			if len(hits) >= limit {
+				break
+			}
+		}
+		return Result{Hits: hits}
 	}
 
-	lex := e.bm25(q.Text, accept)
-	var vec []ranked
+	tokens := unique(Tokenize(q.Text))
+	// 1. Lexical ranking: strict FTS5 prefix -> relaxed FTS5 OR -> stem/fuzzy fallback.
+	lexScores := map[string]float64{}
+	bestChunk := map[string]store.FTSHit{}
+
+	if len(tokens) > 0 {
+		// Exact / prefix AND query first for high precision.
+		strictQ := buildFTSQuery(tokens, "AND", true)
+		addFTS(s.SearchItemsFTS(strictQ, 50), s.SearchChunksFTS(strictQ, 50), 1.5, lexScores, bestChunk)
+
+		// Relaxed OR query with stemmed prefixes.
+		var expanded []string
+		for _, t := range tokens {
+			expanded = append(expanded, t)
+			if st := Stem(t); st != t && len(st) >= 3 {
+				expanded = append(expanded, st)
+			}
+		}
+		expanded = unique(expanded)
+		orQ := buildFTSQuery(expanded, "OR", true)
+		addFTS(s.SearchItemsFTS(orQ, 60), s.SearchChunksFTS(orQ, 60), 1.0, lexScores, bestChunk)
+	}
+
+	// Cache candidate items & run lightweight stem/fuzzy check if recall is low.
+	allItems := s.ListItems(store.ListFilter{Limit: 5000})
+	itemByID := make(map[string]*store.Item, len(allItems))
+	for _, it := range allItems {
+		itemByID[it.ID] = it
+	}
+
+	if len(lexScores) < limit && len(tokens) > 0 {
+		runFuzzyFallback(allItems, tokens, accept, lexScores)
+	}
+
+	// Convert lexical scores to ranked list.
+	lexRanked := filterAndRank(lexScores, itemByID, accept)
+
+	// 2. Vector ranking (when query embedding supplied).
+	vecScores := map[string]float64{}
 	if len(q.Vector) > 0 {
-		vec = e.cosine(q.Vector, q.VectorKey, accept)
+		vecs := s.AllVectors(q.VectorKey)
+		for _, sv := range vecs {
+			it := itemByID[sv.OwnerID]
+			if !accept(it) {
+				continue
+			}
+			sim := dot(q.Vector, sv.Vec)
+			if sim > vecScores[sv.OwnerID] {
+				vecScores[sv.OwnerID] = sim
+			}
+		}
 	}
+	vecRanked := filterAndRank(vecScores, itemByID, accept)
 
+	// 3. Fuse rankings with RRF + domain boosts.
 	fused := map[string]float64{}
-	for i, r := range lex {
-		fused[r.id] += 1 / (rrfK + float64(i) + 1)
+	for i, r := range lexRanked {
+		fused[r.id] += 1.0 / (rrfK + float64(i) + 1)
 	}
-	for i, r := range vec {
-		fused[r.id] += 1 / (rrfK + float64(i) + 1)
+	for i, r := range vecRanked {
+		fused[r.id] += 1.0 / (rrfK + float64(i) + 1)
 	}
 
-	lexScore := map[string]float64{}
-	for _, r := range lex {
-		lexScore[r.id] = r.score
-	}
-	vecScore := map[string]float64{}
-	for _, r := range vec {
-		vecScore[r.id] = r.score
+	var suggestions []string
+	var notes []string
+	if len(fused) == 0 && len(tokens) > 0 {
+		suggestions = suggestTagsAndTitles(s, allItems, tokens)
+		if len(suggestions) > 0 {
+			notes = append(notes, "0 hasil. Mungkin maksud: "+strings.Join(suggestions, ", "))
+		}
+		return Result{Suggestions: suggestions, Notes: notes}
 	}
 
 	type scored struct {
 		id    string
 		score float64
 	}
-	all := make([]scored, 0, len(fused))
-	for id, s := range fused {
-		all = append(all, scored{id, s})
-	}
-	sort.Slice(all, func(i, j int) bool {
-		if all[i].score != all[j].score {
-			return all[i].score > all[j].score
-		}
-		return all[i].id < all[j].id
-	})
-	if len(all) > limit {
-		all = all[:limit]
-	}
-
-	out := make([]Hit, 0, len(all))
-	for _, s := range all {
-		d := e.docs[s.id]
-		if d == nil {
+	outList := make([]scored, 0, len(fused))
+	for id, base := range fused {
+		it := itemByID[id]
+		if it == nil {
 			continue
 		}
-		out = append(out, Hit{
-			Record:  d.rec,
-			Score:   s.score,
-			Lexical: lexScore[s.id],
-			Vector:  vecScore[s.id],
+		mult := scoreMultiplier(it, tokens, q.DeviceID, now)
+		outList = append(outList, scored{id: id, score: base * mult})
+	}
+	sort.Slice(outList, func(i, j int) bool {
+		if outList[i].score != outList[j].score {
+			return outList[i].score > outList[j].score
+		}
+		return outList[i].id < outList[j].id
+	})
+	if len(outList) > limit {
+		outList = outList[:limit]
+	}
+
+	hits := make([]Hit, 0, len(outList))
+	for _, sc := range outList {
+		it := itemByID[sc.id]
+		ch := bestChunk[sc.id]
+		snip := ch.Snippet
+		if snip == "" {
+			snip = snippetFor(it)
+		}
+		hits = append(hits, Hit{
+			Item:        it,
+			Score:       sc.score,
+			Lexical:     lexScores[sc.id],
+			Vector:      vecScores[sc.id],
+			BestSection: ch.HeadingPath,
+			Snippet:     snip,
 		})
 	}
+	return Result{Hits: hits, Notes: notes}
+}
+
+func addFTS(items, chunks []store.FTSHit, weight float64, scores map[string]float64, bestChunk map[string]store.FTSHit) {
+	for _, h := range items {
+		// SQLite bm25() returns negative numbers where more negative = better.
+		s := (-h.Rank + 0.01) * weight
+		if s < 0.01 {
+			s = 0.01 * weight
+		}
+		if s > scores[h.ItemID] {
+			scores[h.ItemID] = s
+		}
+	}
+	for _, h := range chunks {
+		s := (-h.Rank + 0.01) * weight * 0.9
+		if s < 0.01 {
+			s = 0.01 * weight * 0.9
+		}
+		if s > scores[h.ItemID] {
+			scores[h.ItemID] = s
+		}
+		if _, exists := bestChunk[h.ItemID]; !exists {
+			bestChunk[h.ItemID] = h
+		}
+	}
+}
+
+func runFuzzyFallback(items []*store.Item, queryTokens []string, accept func(*store.Item) bool, scores map[string]float64) {
+	for _, it := range items {
+		if !accept(it) || scores[it.ID] > 0 {
+			continue
+		}
+		docTokens := Tokenize(it.Title + " " + strings.Join(it.Tags, " ") + " " + it.Entity + " " + it.Summary + " " + it.Body)
+		docSet := make(map[string]bool, len(docTokens))
+		for _, dt := range docTokens {
+			docSet[dt] = true
+			docSet[Stem(dt)] = true
+		}
+		matched := 0.0
+		for _, qt := range queryTokens {
+			qStem := Stem(qt)
+			if docSet[qt] || docSet[qStem] {
+				matched += 1.0
+				continue
+			}
+			// Allow 1-edit typo on terms >= 4 chars.
+			if len(qt) >= 4 {
+				for dt := range docSet {
+					if len(dt) >= 4 && DamerauLevenshtein(qt, dt) <= 1 {
+						matched += 0.7
+						break
+					}
+				}
+			}
+		}
+		if matched > 0 {
+			scores[it.ID] = matched * 0.5
+		}
+	}
+}
+
+func scoreMultiplier(it *store.Item, tokens []string, localDevice string, now int64) float64 {
+	mult := 1.0
+	if it.Pinned {
+		mult *= 1.30
+	}
+	if it.Importance >= 3 {
+		mult *= 1.20
+	} else if it.Importance == 2 {
+		mult *= 1.08
+	}
+	// Exact title/tag/entity hit bonus.
+	lowerTitle := strings.ToLower(it.Title)
+	for _, t := range tokens {
+		if strings.Contains(lowerTitle, t) {
+			mult *= 1.12
+			break
+		}
+	}
+	if it.Entity != "" {
+		le := strings.ToLower(it.Entity)
+		for _, t := range tokens {
+			if strings.Contains(le, t) {
+				mult *= 1.15
+				break
+			}
+		}
+	}
+	// Keep other devices' private scope quiet unless explicitly queried.
+	if strings.HasPrefix(it.Scope, "device:") && localDevice != "" && it.Scope != "device:"+localDevice {
+		mult *= 0.80
+	}
+	// Gentle type-aware recency decay.
+	ageDays := float64(now-it.UpdatedAt) / 86400.0
+	if ageDays > 0 {
+		switch it.Kind {
+		case store.KindDecision, store.KindPreferensi, store.KindSkill:
+			mult *= 1.0 - math.Min(0.08, ageDays/3650.0) // very slow decay
+		case store.KindEpisode, store.KindDaily, store.KindJournal:
+			mult *= 1.0 / (1.0 + ageDays/180.0) // stronger recency preference
+		default:
+			mult *= 1.0 / (1.0 + ageDays/730.0)
+		}
+	}
+	// Small boost for frequently useful records.
+	if it.HitCount > 0 {
+		mult *= 1.0 + math.Min(0.15, math.Log1p(float64(it.HitCount))*0.04)
+	}
+	return mult
+}
+
+func suggestTagsAndTitles(s *store.Store, items []*store.Item, tokens []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(cand string) {
+		cand = strings.TrimSpace(cand)
+		if cand == "" || seen[strings.ToLower(cand)] || len(out) >= 5 {
+			return
+		}
+		seen[strings.ToLower(cand)] = true
+		out = append(out, cand)
+	}
+	for _, tc := range s.ListTags() {
+		for _, qt := range tokens {
+			if len(qt) >= 3 && (strings.Contains(tc.Tag, qt) || DamerauLevenshtein(qt, tc.Tag) <= 2) {
+				add("#" + tc.Tag)
+			}
+		}
+	}
+	for _, it := range items {
+		for _, wt := range Tokenize(it.Title) {
+			for _, qt := range tokens {
+				if len(qt) >= 4 && DamerauLevenshtein(qt, wt) <= 2 {
+					add(it.Title)
+					break
+				}
+			}
+		}
+	}
 	return out
+}
+
+func buildFTSQuery(tokens []string, op string, prefix bool) string {
+	var parts []string
+	for _, t := range tokens {
+		clean := strings.Map(func(r rune) rune {
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+				return r
+			}
+			return -1
+		}, strings.ToLower(t))
+		if len(clean) < 2 {
+			continue
+		}
+		if prefix && len(clean) >= 3 {
+			parts = append(parts, `"`+clean+`"*`)
+		} else {
+			parts = append(parts, `"`+clean+`"`)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, " "+op+" ")
 }
 
 type ranked struct {
@@ -233,94 +393,12 @@ type ranked struct {
 	score float64
 }
 
-func (e *Engine) list(accept func(*format.Record) bool, limit int) []Hit {
-	var recs []*format.Record
-	for _, d := range e.docs {
-		if accept(d.rec) {
-			recs = append(recs, d.rec)
-		}
-	}
-	sort.Slice(recs, func(i, j int) bool {
-		if recs[i].Created != recs[j].Created {
-			return recs[i].Created > recs[j].Created
-		}
-		return recs[i].ID < recs[j].ID
-	})
-	if len(recs) > limit {
-		recs = recs[:limit]
-	}
-	out := make([]Hit, 0, len(recs))
-	for _, r := range recs {
-		out = append(out, Hit{Record: r})
-	}
-	return out
-}
-
-func (e *Engine) bm25(text string, accept func(*format.Record) bool) []ranked {
-	terms := unique(Tokenize(text))
-	if len(terms) == 0 || e.n == 0 {
-		return nil
-	}
-	avgdl := e.totalLen / float64(e.n)
-	if avgdl == 0 {
-		avgdl = 1
-	}
-	scores := map[string]float64{}
-	for _, t := range terms {
-		post := e.postings[t]
-		if len(post) == 0 {
-			continue
-		}
-		df := float64(len(post))
-		idf := math.Log(1 + (float64(e.n)-df+0.5)/(df+0.5))
-		for id, tf := range post {
-			d := e.docs[id]
-			if d == nil || !accept(d.rec) {
-				continue
-			}
-			norm := tf * (k1 + 1)
-			denom := tf + k1*(1-bParam+bParam*d.len/avgdl)
-			if denom == 0 {
-				continue
-			}
-			scores[id] += idf * norm / denom
-		}
-	}
-	return toRanked(scores)
-}
-
-func (e *Engine) cosine(query []float32, key string, accept func(*format.Record) bool) []ranked {
-	scores := map[string]float64{}
-	for id, byKey := range e.vectors {
-		d := e.docs[id]
-		if d == nil || !accept(d.rec) {
-			continue
-		}
-		var v []float32
-		if key != "" {
-			v = byKey[key]
-		} else {
-			for _, cand := range byKey {
-				v = cand
-				break
-			}
-		}
-		if len(v) == 0 || len(v) != len(query) {
-			continue
-		}
-		var dot float64
-		for i := range v {
-			dot += float64(v[i]) * float64(query[i])
-		}
-		scores[id] = dot
-	}
-	return toRanked(scores)
-}
-
-func toRanked(scores map[string]float64) []ranked {
+func filterAndRank(scores map[string]float64, byID map[string]*store.Item, accept func(*store.Item) bool) []ranked {
 	out := make([]ranked, 0, len(scores))
 	for id, s := range scores {
-		out = append(out, ranked{id, s})
+		if accept(byID[id]) {
+			out = append(out, ranked{id: id, score: s})
+		}
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].score != out[j].score {
@@ -331,23 +409,47 @@ func toRanked(scores map[string]float64) []ranked {
 	return out
 }
 
+func snippetFor(it *store.Item) string {
+	if store.IsNoteKind(it.Kind) && it.Summary != "" {
+		return it.Summary
+	}
+	s := strings.ReplaceAll(it.Body, "\n", " ")
+	s = strings.TrimSpace(s)
+	r := []rune(s)
+	if len(r) > 180 {
+		return string(r[:179]) + "…"
+	}
+	return s
+}
+
+func dot(a, b []float32) float64 {
+	if len(a) != len(b) || len(a) == 0 {
+		return 0
+	}
+	var sum float64
+	for i := range a {
+		sum += float64(a[i]) * float64(b[i])
+	}
+	return sum
+}
+
 func unique(in []string) []string {
 	seen := map[string]bool{}
-	out := in[:0]
+	var out []string
 	for _, t := range in {
-		if seen[t] {
-			continue
+		if !seen[t] {
+			seen[t] = true
+			out = append(out, t)
 		}
-		seen[t] = true
-		out = append(out, t)
 	}
 	return out
 }
 
 func anyTag(have, want []string) bool {
 	for _, w := range want {
+		lw := strings.ToLower(w)
 		for _, h := range have {
-			if h == w {
+			if strings.ToLower(h) == lw {
 				return true
 			}
 		}

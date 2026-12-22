@@ -1,0 +1,9 @@
+{
+  "name": "otak — Notes & AI Memory",
+  "short_name": "otak",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f1117",
+  "theme_color": "#7c5cff",
+  "description": "Pengganti Obsidian & memori persisten AI lintas perangkat"
+}

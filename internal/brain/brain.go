@@ -1,50 +1,42 @@
-// Package brain ties the container store, the search index and the embedder
-// together into the single object used by the CLI and the MCP server.
+// Package brain ties the SQLite v2 store, hybrid search engine, context
+// packer, Markdown parser, and embedding provider into one clean API shared by
+// the CLI, MCP server (stdio & HTTP), Web UI, and Sync Hub.
 package brain
 
 import (
 	"context"
-	"crypto/rand"
 	"fmt"
-	"sort"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"otak/internal/contextpack"
 	"otak/internal/embed"
-	"otak/internal/format"
+	"otak/internal/markdown"
 	"otak/internal/search"
 	"otak/internal/store"
 )
 
 // Options configures Open.
 type Options struct {
-	Path     string
-	ReadOnly bool
-	// NoEmbedder disables provider detection (tests, hermetic runs).
+	Path       string
+	ReadOnly   bool
 	NoEmbedder bool
-	// NoBlock returns store.ErrBusy instead of waiting for the file lock.
-	NoBlock bool
-	// Embedder overrides provider detection (tests).
-	Embedder embed.Embedder
+	Embedder   embed.Embedder
 }
 
-// Brain is one open data.otak container plus its in-memory index.
+// Brain wraps an open .otak vault plus its embedder.
 type Brain struct {
-	mu     sync.Mutex
-	store  *store.Store
-	engine *search.Engine
-	emb    embed.Embedder
-	warn   []string
+	mu    sync.Mutex
+	store *store.Store
+	emb   embed.Embedder
+	warn  []string
 }
 
-// Open loads the container and builds the index.
+// Open opens an existing .otak vault.
 func Open(opts Options) (*Brain, error) {
-	openFn := store.Open
-	if opts.NoBlock {
-		openFn = store.OpenTry
-	}
-	st, err := openFn(opts.Path, opts.ReadOnly)
+	st, err := store.Open(opts.Path, opts.ReadOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -52,39 +44,31 @@ func Open(opts Options) (*Brain, error) {
 	if emb == nil && !opts.NoEmbedder {
 		emb = embed.Detect(context.Background())
 	}
-	b := newBrain(st, emb)
+	b := &Brain{store: st, emb: emb}
 	b.refreshWarnings()
 	return b, nil
 }
 
-// Wrap builds a Brain around an already-open store (lock fallback paths).
-func Wrap(st *store.Store) *Brain {
-	b := newBrain(st, embed.Detect(context.Background()))
+// Wrap wraps an already-open Store.
+func Wrap(st *store.Store, emb embed.Embedder) *Brain {
+	b := &Brain{store: st, emb: emb}
 	b.refreshWarnings()
 	return b
 }
 
-func newBrain(st *store.Store, emb embed.Embedder) *Brain {
-	b := &Brain{store: st, engine: search.New(), emb: emb}
-	for _, rec := range st.List() {
-		b.engine.Index(rec)
-		for key, vec := range st.Vectors(rec.ID) {
-			b.engine.SetVector(rec.ID, key, vec)
-		}
-	}
-	return b
-}
-
-// Close releases the container lock.
+// Close closes the underlying vault.
 func (b *Brain) Close() error { return b.store.Close() }
 
-// Store exposes the underlying container (CLI maintenance commands).
+// Store exposes the underlying store.
 func (b *Brain) Store() *store.Store { return b.store }
 
-// Path returns the container path.
+// Path returns the vault file path.
 func (b *Brain) Path() string { return b.store.Path() }
 
-// EmbedderName reports the active embedding provider, or "" when lexical only.
+// Embedder returns the active embedding provider (or nil).
+func (b *Brain) Embedder() embed.Embedder { return b.emb }
+
+// EmbedderName reports the active embedding provider name or "".
 func (b *Brain) EmbedderName() string {
 	if b.emb == nil {
 		return ""
@@ -92,7 +76,7 @@ func (b *Brain) EmbedderName() string {
 	return b.emb.Name()
 }
 
-// Warnings are human/model-readable notes about degraded modes.
+// Warnings returns model/user-facing health notes.
 func (b *Brain) Warnings() []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -104,441 +88,414 @@ func (b *Brain) Warnings() []string {
 func (b *Brain) refreshWarnings() {
 	var w []string
 	if b.emb == nil {
-		w = append(w, "embedding: tidak ada provider (Ollama tidak terdeteksi) → pencarian kata saja")
+		w = append(w, "embedding: mode lexical FTS5+stemmer+fuzzy (set Ollama / GOOGLE_AI_API_KEY / OTAK_OPENAI_BASE / OTAK_HUB_URL untuk vektor semantik)")
 	}
-	meta := b.store.Meta()
-	if meta.EmbeddingKey != "" && b.emb != nil && b.emb.Key() != "" && b.emb.Key() != meta.EmbeddingKey {
-		w = append(w, fmt.Sprintf("embedding_key berbeda: file=%s mesin=%s → jalankan `otak reembed`", meta.EmbeddingKey, b.emb.Key()))
+	st := b.store.Stats()
+	if st.ConflictsOpen > 0 {
+		w = append(w, fmt.Sprintf("%d konflik sync belum diselesaikan → jalankan `otak conflicts` atau buka Web UI", st.ConflictsOpen))
 	}
 	b.warn = w
 }
 
-// Get returns one live record.
-func (b *Brain) Get(id string) (*format.Record, bool) { return b.store.Get(id) }
-
-// List returns live records, newest first.
-func (b *Brain) List() []*format.Record { return b.store.List() }
-
-// WriteResult reports what happened when a record was written.
+// WriteResult summarizes a write operation (note or atom).
 type WriteResult struct {
-	ID        string
-	VectorKey string
-	Notes     []string
+	ID         string
+	Path       string
+	VectorKey  string
+	Notes      []string
+	DupBlocked bool
 }
 
-// Write validates, stores, indexes and (when possible) embeds a record.
-func (b *Brain) Write(ctx context.Context, rec *format.Record) (WriteResult, error) {
+// WriteAtom validates (with auto-normalize, ambiguity guardrails, and smart dedup)
+// and persists an atomic AI memory.
+func (b *Brain) WriteAtom(ctx context.Context, it *store.Item, force bool) (WriteResult, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if rec.ID == "" {
-		rec.ID = b.newID()
+	if it.Kind == "" {
+		it.Kind = store.KindFact
 	}
-	if rec.Created == 0 {
-		rec.Created = time.Now().Unix()
+	if !store.IsAtomKind(it.Kind) {
+		return WriteResult{}, fmt.Errorf("kind %q bukan memori atomik (gunakan fact, decision, preferensi, episode, skill, asset; untuk catatan panjang gunakan note_write)", it.Kind)
 	}
-	if rec.Updated == 0 {
-		rec.Updated = rec.Created
-	}
-	if rec.Lang == "" {
-		rec.Lang = "id"
-	}
-	if err := rec.Validate(); err != nil {
+	contextpack.NormalizeAtom(it)
+	if err := it.Validate(); err != nil {
 		return WriteResult{}, err
 	}
-	if err := b.store.Add(rec); err != nil {
-		return WriteResult{}, err
-	}
-	b.engine.Index(rec)
 
-	res := WriteResult{ID: rec.ID}
-	res.Notes = append(res.Notes, b.similarLocked(rec)...)
-	key := b.embedRecordLocked(ctx, rec)
-	res.VectorKey = key
+	var notes []string
+	if warn := contextpack.CheckAmbiguity(it); warn != "" {
+		notes = append(notes, warn)
+	}
+	if !force {
+		dups := contextpack.FindDuplicates(b.store, it)
+		for _, d := range dups {
+			if d.Exact || d.Score >= 0.80 {
+				return WriteResult{
+					ID:         d.Existing.ID,
+					DupBlocked: true,
+					Notes: []string{
+						fmt.Sprintf("MIRIP [%s] %s — %s. Untuk ubah pakai brain_update(id=%q), atau panggil ulang dengan force=true bila memang fakta berbeda.",
+							d.Existing.ID, d.Existing.Title, oneLine(d.Existing.Body), d.Existing.ID),
+					},
+				}, nil
+			}
+			if d.Conflict {
+				notes = append(notes, fmt.Sprintf("cek konflik dengan [%s] %s (%s)", d.Existing.ID, d.Existing.Title, d.Existing.Kind))
+			} else {
+				notes = append(notes, fmt.Sprintf("mirip dengan [%s] %s — pertimbangkan brain_update", d.Existing.ID, d.Existing.Title))
+			}
+		}
+	}
+
+	if err := b.store.PutItem(it); err != nil {
+		return WriteResult{}, err
+	}
+	vecKey := b.embedItemLocked(ctx, it)
 	b.refreshWarnings()
-	return res, nil
+	return WriteResult{ID: it.ID, VectorKey: vecKey, Notes: notes}, nil
 }
 
-// Update supersedes oldID with a modified copy of it (append-only lineage).
-func (b *Brain) Update(ctx context.Context, oldID string, mutate func(*format.Record)) (WriteResult, error) {
+// UpdateAtom supersedes oldID with a modified atom while preserving lineage.
+func (b *Brain) UpdateAtom(ctx context.Context, oldID string, mutate func(*store.Item)) (WriteResult, error) {
 	b.mu.Lock()
-	old, ok := b.store.Get(oldID)
-	b.mu.Unlock()
+	defer b.mu.Unlock()
+	old, ok := b.store.GetItem(oldID)
 	if !ok {
 		return WriteResult{}, fmt.Errorf("%w: %s", store.ErrNotFound, oldID)
 	}
+	next := *old
+	next.ID = ""
+	next.CreatedAt = 0
+	next.BaseHLC = ""
 	if mutate != nil {
-		mutate(old)
+		mutate(&next)
 	}
-	old.ID = ""
-	old.Supersedes = ""
-	old.Created = 0
-	old.Updated = 0
-
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if old.ID == "" {
-		old.ID = b.newID()
-	}
-	old.Created = time.Now().Unix()
-	old.Updated = old.Created
-	if old.Lang == "" {
-		old.Lang = "id"
-	}
-	if err := old.Validate(); err != nil {
+	contextpack.NormalizeAtom(&next)
+	if err := next.Validate(); err != nil {
 		return WriteResult{}, err
 	}
-	if err := b.store.Supersede(oldID, old); err != nil {
+	if err := b.store.SupersedeItem(oldID, &next); err != nil {
 		return WriteResult{}, err
 	}
-	b.engine.Remove(oldID)
-	b.engine.Index(old)
-
-	res := WriteResult{ID: old.ID}
-	res.Notes = append(res.Notes, "record lama "+oldID+" digantikan (append-only)")
-	res.VectorKey = b.embedRecordLocked(ctx, old)
+	vecKey := b.embedItemLocked(ctx, &next)
 	b.refreshWarnings()
-	return res, nil
+	return WriteResult{
+		ID:        next.ID,
+		VectorKey: vecKey,
+		Notes:     []string{"menggantikan record lama " + oldID + " (append-only)"},
+	}, nil
 }
 
-// Forget tombstones a record.
+// WriteNote creates, replaces, or appends to a long-form Markdown note.
+func (b *Brain) WriteNote(ctx context.Context, path, title, body, kind string, appendMode bool, tags []string) (WriteResult, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if kind == "" {
+		kind = store.KindNote
+	}
+	if !store.IsNoteKind(kind) {
+		return WriteResult{}, fmt.Errorf("kind catatan tidak valid: %q (pilih: note, daily, doc, journal)", kind)
+	}
+	if kind == store.KindDaily && path == "" {
+		today := time.Now().Format("2006-01-02")
+		path = "daily/" + today + ".md"
+		if title == "" {
+			title = today
+		}
+	}
+	if path == "" && title != "" {
+		path = markdown.Slugify(title) + ".md"
+	}
+	if path != "" && !strings.HasSuffix(strings.ToLower(path), ".md") {
+		path += ".md"
+	}
+
+	var existing *store.Item
+	if path != "" {
+		if it, ok := b.store.GetItemByRef(path); ok && store.IsNoteKind(it.Kind) {
+			existing = it
+		}
+	}
+	var it *store.Item
+	if existing != nil {
+		it = existing
+		if appendMode {
+			sep := "\n\n"
+			if strings.TrimSpace(it.Body) == "" || strings.HasSuffix(it.Body, "\n\n") {
+				sep = ""
+			} else if strings.HasSuffix(it.Body, "\n") {
+				sep = "\n"
+			}
+			it.Body = it.Body + sep + body
+		} else {
+			it.Body = body
+		}
+		if title != "" {
+			it.Title = title
+		}
+		if len(tags) > 0 {
+			it.Tags = tags
+		}
+	} else {
+		if title == "" {
+			base := strings.TrimSuffix(filepath.Base(path), ".md")
+			parsed := markdown.Parse(body, base)
+			title = parsed.Title
+		}
+		it = &store.Item{
+			Kind:       kind,
+			Path:       path,
+			Scope:      "shared",
+			Title:      title,
+			Body:       body,
+			Tags:       tags,
+			Lang:       "id",
+			Importance: 1,
+			Status:     "active",
+		}
+	}
+
+	if err := b.store.PutItem(it); err != nil {
+		return WriteResult{}, err
+	}
+	vecKey := b.embedItemLocked(ctx, it)
+	b.refreshWarnings()
+	return WriteResult{ID: it.ID, Path: it.Path, VectorKey: vecKey}, nil
+}
+
+// GetOrCreateDaily returns today's daily note (creating it if missing).
+func (b *Brain) GetOrCreateDaily(ctx context.Context, dateStr string) (*store.Item, error) {
+	if dateStr == "" {
+		dateStr = time.Now().Format("2006-01-02")
+	}
+	path := "daily/" + dateStr + ".md"
+	if it, ok := b.store.GetItemByRef(path); ok && store.IsNoteKind(it.Kind) {
+		return it, nil
+	}
+	tmpl := fmt.Sprintf("# %s\n\n## Fokus Hari Ini\n- [ ] \n\n## Catatan\n\n## Keputusan / Pelajaran\n", dateStr)
+	res, err := b.WriteNote(ctx, path, dateStr, tmpl, store.KindDaily, false, []string{"daily"})
+	if err != nil {
+		return nil, err
+	}
+	it, _ := b.store.GetItem(res.ID)
+	return it, nil
+}
+
+// Forget tombstones an item (atom or note).
 func (b *Brain) Forget(id, reason string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if err := b.store.Tombstone(id, reason); err != nil {
+	if err := b.store.DeleteItem(id, reason); err != nil {
 		return err
 	}
-	b.engine.Remove(id)
+	b.refreshWarnings()
 	return nil
 }
 
-// Search runs hybrid retrieval. The query is embedded when the provider is
-// compatible with the file's embedding_key.
-func (b *Brain) Search(ctx context.Context, q search.Query) ([]search.Hit, []string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	var notes []string
-	if b.emb != nil && q.Text != "" {
-		vec, err := b.emb.Embed(ctx, q.Text)
-		if err == nil {
-			key := b.emb.Key()
-			fileKey := b.store.Meta().EmbeddingKey
-			switch {
-			case fileKey == "":
-				q.Vector, q.VectorKey = vec, key
-			case fileKey == key:
-				q.Vector, q.VectorKey = vec, key
-			default:
-				notes = append(notes, fmt.Sprintf("vektor diabaikan: file=%s mesin=%s", fileKey, key))
+// ReadSection returns either an atom, a full note, a note's outline, or a
+// specific heading section (L3 progressive disclosure for small models).
+func (b *Brain) ReadSection(ref, section string) (string, *store.Item, error) {
+	it, ok := b.store.GetItemByRef(ref)
+	if !ok {
+		return "", nil, fmt.Errorf("%w: %q", store.ErrNotFound, ref)
+	}
+	b.store.RecordUsage([]string{it.ID})
+	if store.IsAtomKind(it.Kind) {
+		return FormatItem(it), it, nil
+	}
+	chunks := b.store.Chunks(it.ID)
+	if section == "outline" {
+		parsed := markdown.Parse(it.Body, it.Title)
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "id: %s\npath: %s\ntitle: %s\nsummary: %s\noutline:\n", it.ID, it.Path, it.Title, it.Summary)
+		for _, h := range parsed.Outline {
+			fmt.Fprintf(&sb, "%s- %s (#%s)\n", strings.Repeat("  ", h.Level-1), h.Text, h.Anchor)
+		}
+		bls := b.store.Backlinks(it.ID)
+		if len(bls) > 0 {
+			sb.WriteString("backlinks:\n")
+			for _, bl := range bls {
+				fmt.Fprintf(&sb, "- [%s] %s (%s)\n", bl.SrcID, bl.SrcTitle, bl.SrcPath)
 			}
-		} else {
-			notes = append(notes, "embedding gagal: "+err.Error())
+		}
+		return strings.TrimRight(sb.String(), "\n"), it, nil
+	}
+	if section != "" && section != "full" {
+		secLow := strings.ToLower(strings.TrimPrefix(section, "#"))
+		var matched []string
+		for _, c := range chunks {
+			if strings.Contains(strings.ToLower(c.HeadingPath), secLow) || strings.Contains(strings.ToLower(c.Anchor), secLow) {
+				matched = append(matched, c.Text)
+			}
+		}
+		if len(matched) == 0 {
+			return fmt.Sprintf("section %q tidak ditemukan di %s. Pakai section='outline' untuk melihat daftar heading.", section, it.Path), it, nil
+		}
+		return fmt.Sprintf("[%s] %s · section: %s\n\n%s", it.ID, it.Path, section, strings.Join(matched, "\n\n")), it, nil
+	}
+	return FormatItem(it), it, nil
+}
+
+// Search executes hybrid search across atoms and notes.
+func (b *Brain) Search(ctx context.Context, q search.Query) search.Result {
+	b.mu.Lock()
+	emb := b.emb
+	q.DeviceID = b.store.DeviceID()
+	b.mu.Unlock()
+
+	if emb != nil && strings.TrimSpace(q.Text) != "" {
+		if vec, err := emb.Embed(ctx, q.Text); err == nil {
+			q.Vector = vec
+			q.VectorKey = emb.Key()
 		}
 	}
-	hits := b.engine.Search(q)
-	b.refreshWarnings()
-	return hits, notes
+	res := search.Search(b.store, q)
+	var ids []string
+	for _, h := range res.Hits {
+		ids = append(ids, h.Item.ID)
+	}
+	b.store.RecordUsage(ids)
+	return res
 }
 
-// Briefing renders the deterministic context packet (docs: lemah-ramah).
-func (b *Brain) Briefing(opts BriefingOpts) string {
-	b.mu.Lock()
-	recs := b.store.List()
-	meta := b.store.Meta()
-	b.mu.Unlock()
-	return renderBriefing(recs, meta, opts, b.EmbedderName())
+// Briefing renders L0/L1 core context bounded by budget_tokens.
+func (b *Brain) Briefing(opts contextpack.PackOpts) string {
+	opts.DeviceID = b.store.DeviceID()
+	opts.EmbName = b.EmbedderName()
+	opts.Conflicts = b.store.Stats().ConflictsOpen
+	return contextpack.PackBriefing(b.store, opts)
 }
 
-// Status is the health report behind brain_status / `otak stats`.
+// Context packs L0-L3 task-relevant context bounded by budget_tokens.
+func (b *Brain) Context(ctx context.Context, opts contextpack.PackOpts) string {
+	opts.DeviceID = b.store.DeviceID()
+	opts.EmbName = b.EmbedderName()
+	opts.Conflicts = b.store.Stats().ConflictsOpen
+	if b.emb != nil && strings.TrimSpace(opts.Task) != "" {
+		if vec, err := b.emb.Embed(ctx, opts.Task); err == nil {
+			opts.QueryVec = vec
+			opts.QueryVecKey = b.emb.Key()
+		}
+	}
+	return contextpack.PackContext(b.store, opts)
+}
+
+// Status returns vault stats plus active embedder and warnings.
 type Status struct {
 	store.Stats
-	Embedder  string   `json:"embedder"`
-	IndexSize int      `json:"index_size"`
-	Warnings  []string `json:"warnings,omitempty"`
+	Embedder string   `json:"embedder"`
+	Warnings []string `json:"warnings,omitempty"`
 }
 
-// Status snapshots container + index health.
+// Status snapshots vault health.
 func (b *Brain) Status() Status {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	st := b.store.Stats()
-	st.Meta = b.store.Meta()
 	return Status{
-		Stats:     st,
-		Embedder:  b.EmbedderName(),
-		IndexSize: b.engine.Len(),
-		Warnings:  b.warn,
+		Stats:    b.store.Stats(),
+		Embedder: b.EmbedderName(),
+		Warnings: append([]string(nil), b.warn...),
 	}
 }
 
-// Reembed rewrites every vector with the current provider and updates META.
+// Reembed recomputes int8-quantized embeddings for all active items.
 func (b *Brain) Reembed(ctx context.Context) (int, error) {
 	if b.emb == nil {
-		return 0, fmt.Errorf("tidak ada provider embedding (jalankan Ollama atau set OTAK_EMBED_MODEL)")
+		return 0, fmt.Errorf("tidak ada provider embedding (Ollama / GOOGLE_AI_API_KEY / OTAK_OPENAI_BASE / OTAK_HUB_URL)")
 	}
-	b.mu.Lock()
-	recs := b.store.List()
-	b.mu.Unlock()
-
+	items := b.store.ListItems(store.ListFilter{Limit: 100000})
 	done := 0
-	for _, rec := range recs {
-		vec, err := b.emb.Embed(ctx, embedText(rec))
+	for _, it := range items {
+		txt := embedText(it)
+		vec, err := b.emb.Embed(ctx, txt)
 		if err != nil {
 			return done, err
 		}
-		b.mu.Lock()
-		err = b.store.PutVector(rec.ID, b.emb.Key(), vec)
-		if err == nil {
-			b.engine.SetVector(rec.ID, b.emb.Key(), vec)
-			done++
-		}
-		b.mu.Unlock()
-		if err != nil {
+		if err := b.store.PutVector(it.ID, "item", b.emb.Key(), vec); err != nil {
 			return done, err
 		}
+		done++
 	}
-	b.mu.Lock()
-	err := b.store.SetMeta(format.Meta{EmbeddingKey: b.emb.Key(), Schema: 1})
-	if err == nil {
-		b.refreshWarnings()
+	if b.emb.Key() != "" {
+		_ = b.store.SetMeta("embedding_key", b.emb.Key())
 	}
-	b.mu.Unlock()
-	return done, err
+	return done, nil
 }
 
-// Compact rewrites the container, dropping dead events.
-func (b *Brain) Compact() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.store.Compact()
-}
-
-// ReadImage returns the blob referenced by an asset record.
-func (b *Brain) ReadImage(id string) ([]byte, string, error) {
-	rec, ok := b.store.Get(id)
-	if !ok {
-		return nil, "", fmt.Errorf("%w: %s", store.ErrNotFound, id)
-	}
-	if rec.Type != format.TypeAsset || rec.SHA256 == "" {
-		return nil, "", fmt.Errorf("record %s bukan asset dengan blob", id)
-	}
-	sha, err := format.ParseSHA256(rec.SHA256)
-	if err != nil {
-		return nil, "", err
-	}
-	data, mime, err := b.store.ReadBlob(sha)
-	if err != nil {
-		return nil, "", err
-	}
-	return data, format.MIMEType(mime), nil
-}
-
-// PutImage stores binary data against an asset record.
-func (b *Brain) PutImage(id string, mime byte, data []byte) (string, error) {
-	sum, err := b.store.PutBlob(id, mime, data)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("%x", sum), nil
-}
-
-// embedRecordLocked embeds a record's text and stores the vector.
-// Caller must hold b.mu.
-func (b *Brain) embedRecordLocked(ctx context.Context, rec *format.Record) string {
+func (b *Brain) embedItemLocked(ctx context.Context, it *store.Item) string {
 	if b.emb == nil {
 		return ""
 	}
-	vec, err := b.emb.Embed(ctx, embedText(rec))
+	vec, err := b.emb.Embed(ctx, embedText(it))
 	if err != nil {
 		return ""
 	}
 	key := b.emb.Key()
-	if fileKey := b.store.Meta().EmbeddingKey; fileKey != "" && fileKey != key {
-		return "" // provider differs from the file: stay lexical
-	}
-	if err := b.store.PutVector(rec.ID, key, vec); err != nil {
+	if err := b.store.PutVector(it.ID, "item", key, vec); err != nil {
 		return ""
 	}
-	b.engine.SetVector(rec.ID, key, vec)
-	if b.store.Meta().EmbeddingKey != key {
-		_ = b.store.SetMeta(format.Meta{EmbeddingKey: key, Schema: 1})
+	if b.store.Meta().EmbeddingKey == "" {
+		_ = b.store.SetMeta("embedding_key", key)
 	}
 	return key
 }
 
-// similarLocked advises about near-duplicate titles in the same scope.
-func (b *Brain) similarLocked(rec *format.Record) []string {
-	hits := b.engine.Search(search.Query{
-		Text:  rec.Title,
-		Scope: rec.Scope,
-		Limit: 3,
-	})
-	var notes []string
-	for _, h := range hits {
-		if h.Record.ID == rec.ID {
-			continue
-		}
-		if strings.EqualFold(strings.TrimSpace(h.Record.Title), strings.TrimSpace(rec.Title)) {
-			notes = append(notes, fmt.Sprintf("mirip dengan [%s] %s — pertimbangkan update", h.Record.ID, h.Record.Title))
-			break
-		}
-	}
-	return notes
-}
-
-// newID mints a unique 6-character id (Crockford-ish base32, lowercase).
-func (b *Brain) newID() string {
-	const alpha = "0123456789abcdefghjkmnpqrstvwxyz"
-	for attempt := 0; attempt < 32; attempt++ {
-		var buf [6]byte
-		if _, err := rand.Read(buf[:]); err != nil {
-			return fmt.Sprintf("%06d", time.Now().UnixNano()%1000000)
-		}
-		id := make([]byte, 6)
-		for i, c := range buf {
-			id[i] = alpha[int(c)%len(alpha)]
-		}
-		if _, ok := b.store.Get(string(id)); !ok {
-			return string(id)
-		}
-	}
-	return fmt.Sprintf("r%d", time.Now().UnixNano()%100000000)
-}
-
-func embedText(rec *format.Record) string {
+func embedText(it *store.Item) string {
 	var sb strings.Builder
-	sb.WriteString(rec.Title)
-	sb.WriteString(". ")
-	sb.WriteString(rec.Body)
-	if rec.Caption != "" {
+	sb.WriteString(it.Title)
+	if it.Summary != "" && store.IsNoteKind(it.Kind) {
 		sb.WriteString(". ")
-		sb.WriteString(rec.Caption)
-	}
-	if len(rec.Tags) > 0 {
-		sb.WriteString(". tags: ")
-		sb.WriteString(strings.Join(rec.Tags, ", "))
-	}
-	return sb.String()
-}
-
-// FormatRecord renders one record as plain, model-friendly text.
-func FormatRecord(r *format.Record) string {
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "id: %s\ntype: %s\nscope: %s\nlang: %s\ncreated: %s\n",
-		r.ID, r.Type, r.Scope, r.Lang,
-		time.Unix(r.Created, 0).UTC().Format("2006-01-02 15:04"))
-	if r.Updated != r.Created {
-		fmt.Fprintf(&sb, "updated: %s\n", time.Unix(r.Updated, 0).UTC().Format("2006-01-02 15:04"))
-	}
-	if len(r.Tags) > 0 {
-		fmt.Fprintf(&sb, "tags: %s\n", strings.Join(r.Tags, ", "))
-	}
-	if r.Supersedes != "" {
-		fmt.Fprintf(&sb, "supersedes: %s\n", r.Supersedes)
-	}
-	if r.Source != "" {
-		fmt.Fprintf(&sb, "source: %s\n", r.Source)
-	}
-	if r.Type == format.TypeAsset {
-		fmt.Fprintf(&sb, "caption: %s\n", r.Caption)
-		if r.OCR != "" {
-			fmt.Fprintf(&sb, "ocr: %s\n", r.OCR)
-		}
-		if r.SHA256 != "" {
-			fmt.Fprintf(&sb, "sha256: %s\n", r.SHA256)
-		}
-	}
-	fmt.Fprintf(&sb, "title: %s\nbody:\n%s", oneLine(r.Title), r.Body)
-	return sb.String()
-}
-
-// BriefingOpts bounds the context packet.
-type BriefingOpts struct {
-	MaxBytes int // default 8000
-	MaxItems int // default 40
-	Scope    string
-}
-
-// briefingPriority fixes the reading order for small models: decisions first,
-// running context last.
-var briefingPriority = []string{
-	format.TypeDecision, format.TypePreferensi, format.TypeSkill,
-	format.TypeFact, format.TypeAsset, format.TypeEpisode,
-}
-
-func renderBriefing(recs []*format.Record, meta format.Meta, opts BriefingOpts, embName string) string {
-	if opts.MaxBytes <= 0 {
-		opts.MaxBytes = 8000
-	}
-	if opts.MaxItems <= 0 {
-		opts.MaxItems = 40
-	}
-	byType := map[string][]*format.Record{}
-	for _, r := range recs {
-		if opts.Scope != "" && r.Scope != opts.Scope {
-			continue
-		}
-		byType[r.Type] = append(byType[r.Type], r)
-	}
-	for _, list := range byType {
-		sort.Slice(list, func(i, j int) bool {
-			if list[i].Created != list[j].Created {
-				return list[i].Created > list[j].Created
-			}
-			return list[i].ID < list[j].ID
-		})
-	}
-
-	// Reserve room for the header so the hard byte budget covers the whole packet.
-	budget := opts.MaxBytes - 160
-	if budget < 0 {
-		budget = 0
-	}
-	var lines []string
-	used := 0
-	n := 0
-loop:
-	for _, t := range briefingPriority {
-		for _, r := range byType[t] {
-			if n >= opts.MaxItems {
-				break loop
-			}
-			line := renderLine(r, n+1)
-			if used+len(line)+1 > budget {
-				break loop
-			}
-			lines = append(lines, line)
-			used += len(line) + 1
-			n++
-		}
-	}
-
-	head := fmt.Sprintf("OTAK briefing · %d/%d record · %.1fKB", n, len(recs), float64(used)/1024)
-	if embName != "" {
-		head += " · " + embName
+		sb.WriteString(it.Summary)
 	} else {
-		head += " · lexical"
+		sb.WriteString(". ")
+		body := it.Body
+		if len(body) > 1200 {
+			body = body[:1200]
+		}
+		sb.WriteString(body)
 	}
-	head += "\ncommands: brain_search(q) · brain_get(id) · brain_write · brain_forget"
-	if len(lines) == 0 {
-		return head + "\n(belum ada memori)"
+	if len(it.Tags) > 0 {
+		sb.WriteString(". tags: ")
+		sb.WriteString(strings.Join(it.Tags, ", "))
 	}
-	return head + "\n" + strings.Join(lines, "\n")
+	return sb.String()
 }
 
-func renderLine(r *format.Record, idx int) string {
-	scope := ""
-	if r.Scope != "" && r.Scope != "shared" {
-		scope = "@" + r.Scope
+// FormatItem renders an atom or note cleanly for CLI/MCP display.
+func FormatItem(it *store.Item) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "id: %s\nkind: %s\nscope: %s\n", it.ID, it.Kind, it.Scope)
+	if it.Path != "" {
+		fmt.Fprintf(&sb, "path: %s\n", it.Path)
 	}
-	date := time.Unix(r.Created, 0).UTC().Format("2006-01-02")
-	return fmt.Sprintf("%d. [%s] %s%s %s | %s :: %s",
-		idx, r.ID, r.Type, scope, date, oneLine(r.Title), oneLine(r.Body))
+	if it.Entity != "" {
+		fmt.Fprintf(&sb, "entity: %s\n", it.Entity)
+	}
+	if it.Pinned {
+		sb.WriteString("pinned: true\n")
+	}
+	if it.Importance > 1 {
+		fmt.Fprintf(&sb, "importance: %d\n", it.Importance)
+	}
+	if len(it.Tags) > 0 {
+		fmt.Fprintf(&sb, "tags: %s\n", strings.Join(it.Tags, ", "))
+	}
+	if it.SourceRef != "" {
+		fmt.Fprintf(&sb, "source_ref: %s\n", it.SourceRef)
+	}
+	if it.Caption != "" {
+		fmt.Fprintf(&sb, "caption: %s\n", it.Caption)
+	}
+	if it.SHA256 != "" {
+		fmt.Fprintf(&sb, "sha256: %s\n", it.SHA256)
+	}
+	fmt.Fprintf(&sb, "device: %s\nupdated: %s\ntitle: %s\nbody:\n%s",
+		it.DeviceID, time.Unix(it.UpdatedAt, 0).UTC().Format("2006-01-02 15:04"), it.Title, it.Body)
+	return sb.String()
 }
 
 func oneLine(s string) string {
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.TrimSpace(s)
-	return s
+	return strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
 }

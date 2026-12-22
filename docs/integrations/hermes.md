@@ -1,16 +1,14 @@
-# Hermes
+# Hermes (Multi-Device)
 
-`otak` terdaftar sebagai MCP server stdio di `~/.hermes/config.yaml`
-(YAML) pada blok `mcp_servers`.
+`otak` v2 mendukung dua cara integrasi dengan Hermes sehingga seluruh perangkat berbagi **satu memori persisten**.
 
-## 1. Siapkan binary & file
+## Opsi A: Local-First (MCP stdio + sync)
+
+Cocok jika ingin tetap cepat & jalan offline di tiap perangkat.
 
 ```bash
-sudo install -m 755 dist/otak-linux-amd64 /usr/local/bin/otak
-otak init                      # membuat ~/.otak/data.otak
+otak init                       # atau: otak join <HUB_URL> <CODE>
 ```
-
-## 2. Daftarkan server
 
 Tambahkan ke `~/.hermes/config.yaml`:
 
@@ -21,26 +19,24 @@ mcp_servers:
     args: ["serve"]
     enabled: true
     timeout: 60
-```
-
-Jika file data tidak di `~/.otak/data.otak`:
-
-```yaml
     env:
       OTAK_FILE: /path/ke/data.otak
 ```
 
-Nilai env mendukung referensi `${VAR}` / `${env:VAR}`.
+Sinkronisasi antar perangkat lewat `otak sync --dir <folder-syncthing>` atau `otak sync --hub <HUB_URL>`.
 
-Muat ulang server MCP dari sesi chat: `/reload-mcp`.
+## Opsi B: Central Hub (MCP Streamable HTTP)
 
-## 3. Verifikasi
+Cocok untuk perangkat tipis (HP/Termux/laptop) tanpa perlu binary lokal.
 
-Hermes mem-probe server saat pertama terhubung dan menampilkan checklist tool
-— pastikan ketujuh tool `brain_*` tercentang. Alternatif dari CLI:
+1. Di server/homelab jalankan `otak hub --addr :7777`.
+2. Buat kode pairing (`otak pair`) dan klaim token untuk Hermes.
+3. Arahkan Hermes ke endpoint MCP Streamable HTTP:
+   - URL: `http://<host>:7777/mcp`
+   - Header: `Authorization: Bearer <OTAK_HUB_TOKEN>`
 
-```bash
-hermes config get mcp_servers.otak
-```
+## Rekomendasi Alur untuk Model Kecil
 
-Dari sesi chat: *"panggil brain_briefing lalu rangkum"*.
+1. Awal sesi: panggil `brain_context(task="...")` (otomatis membawa aturan inti *pinned*, `handoff` terakhir, memori relevan, dan outline catatan).
+2. Bila butuh detail catatan panjang: panggil `brain_read(ref, section="outline")` lalu ambil section yang perlu saja.
+3. Akhir sesi / pindah perangkat: panggil `brain_handoff(goal=..., done=..., next_step=...)`.
