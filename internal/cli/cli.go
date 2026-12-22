@@ -24,6 +24,9 @@ func Run(args []string, version string) error {
 	case "version", "--version":
 		fmt.Println("otak", version)
 		return nil
+	// Quick setup & integration
+	case "setup":
+		return cmdSetup(rest)
 	// Core & AI memory
 	case "init":
 		return cmdInit(rest)
@@ -104,9 +107,13 @@ func Run(args []string, version string) error {
 }
 
 func usage(version string) string {
-	return `otak — workspace Hermes, pengganti Obsidian & memori persisten AI lintas perangkat (v` + version + `)
+	return `otak — catatan pribadi, workspace, dan memori permanen untuk AI (v` + version + `)
 
 File default: ~/.otak/data.otak  (ubah dengan --file atau env OTAK_FILE)
+
+Mulai Cepat (Paling Mudah):
+  setup [hermes|claude|cursor|picoclaw|openclaw|zeroclaw]   siapkan & hubungkan ke AI otomatis
+  ui                                                        buka aplikasi catatan di browser
 
 Workspace Hermes & Artifak:
   workspace list|create|info|export|import   kelola ruang kerja proyek Hermes

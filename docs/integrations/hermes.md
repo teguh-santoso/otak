@@ -1,44 +1,54 @@
-# Hermes (Multi-Device)
+# Menghubungkan `otak` ke Hermes
 
-`otak` v2 mendukung dua cara integrasi dengan Hermes sehingga seluruh perangkat berbagi **satu memori persisten**.
+Paling mudah cukup **2 langkah**:
 
-## Opsi A: Local-First (MCP stdio + sync)
+## 1. Pasang `otak` (jika belum)
 
-Cocok jika ingin tetap cepat & jalan offline di tiap perangkat.
+- **Linux / macOS / Termux:**
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/teguh-santoso/otak/main/install.sh | sh
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  irm https://raw.githubusercontent.com/teguh-santoso/otak/main/install.ps1 | iex
+  ```
+
+## 2. Jalankan setup otomatis
 
 ```bash
-otak init                       # atau: otak join <HUB_URL> <CODE>
+otak setup hermes
 ```
 
-Tambahkan ke `~/.hermes/config.yaml`:
+Perintah ini akan:
+1. Membuat file data `~/.otak/data.otak` (jika belum ada).
+2. Mem-backup `~/.hermes/config.yaml` lama ke `~/.hermes/config.yaml.bak`.
+3. Menambahkan konfigurasi `mcp_servers.otak` dengan aman tanpa mengubah pengaturan lain.
 
-```yaml
-mcp_servers:
-  otak:
-    command: /usr/local/bin/otak
-    args: ["serve"]
-    enabled: true
-    timeout: 60
-    env:
-      OTAK_FILE: /path/ke/data.otak
+Setelah itu, di chat Hermes ketik:
+
+```text
+/reload-mcp
 ```
 
-Sinkronisasi antar perangkat lewat `otak sync --dir <folder-syncthing>` atau `otak sync --hub <HUB_URL>`.
+Untuk mencoba, kirim pesan ke Hermes: *"panggil brain_context lalu jelaskan apa yang kamu ingat."*
 
-## Opsi B: Central Hub (MCP Streamable HTTP)
+---
 
-Cocok untuk perangkat tipis (HP/Termux/laptop) tanpa perlu binary lokal.
+## Opsi Lain: Memakai Satu Server untuk Banyak Perangkat (Central Hub)
 
-1. Di server/homelab jalankan `otak hub --addr :7777`.
-2. Buat kode pairing (`otak pair`) dan klaim token untuk Hermes.
-3. Arahkan Hermes ke endpoint MCP Streamable HTTP:
-   - URL: `http://<host>:7777/mcp`
-   - Header: `Authorization: Bearer <OTAK_HUB_TOKEN>`
+Jika kamu punya VPS/komputer rumah dan ingin Hermes di HP/laptop lain terhubung tanpa memasang binary lokal:
 
-## Rekomendasi Alur untuk Model Kecil
+1. Di server jalankan: `otak hub --addr :7777`
+2. Buat kode akses: `otak pair`
+3. Klaim token di perangkat lain atau arahkan Hermes ke endpoint HTTP:
+   - URL: `http://<alamat-server>:7777/mcp`
+   - Header: `Authorization: Bearer <TOKEN>`
 
-1. Awal sesi: panggil `brain_context(task="...", workspace="<proyek>")` (otomatis membawa aturan inti *pinned*, instruksi workspace, `handoff` terakhir, memori relevan, pointer artifak, dan outline catatan).
-2. Bila butuh membuat/mengelola ruang kerja proyek: panggil `workspace_manage(action="list"|"create", workspace="...")`.
-3. Untuk menyimpan output/deliverable (kode, HTML/SVG, CSV, laporan, gambar/PDF base64): panggil `artifact_save(workspace="...", path="...", content="...", caption="...")`. Setiap pembaruan otomatis menjadi revisi baru.
-4. Bila butuh membaca isi artifak atau catatan panjang: panggil `artifact_read(ref, start_line=1, end_line=80)` atau `brain_read(ref, section="outline")`.
-5. Akhir sesi / pindah perangkat: panggil `brain_handoff(workspace="...", goal=..., done=..., next_step=...)`.
+---
+
+## Alur Singkat agar Model Kecil Lebih Pintar
+
+1. **Awal sesi:** panggil `brain_context(task="...", workspace="<proyek>")`.
+2. **Simpan hasil kerja:** panggil `artifact_save(workspace="...", path="...", content="...", caption="...")`.
+3. **Baca sebagian file/catatan panjang:** panggil `artifact_read(ref, start_line=1, end_line=80)` atau `brain_read(ref, section="outline")`.
+4. **Selesai / mau pindah perangkat:** panggil `brain_handoff(workspace="...", goal=..., done=..., next_step=...)`.

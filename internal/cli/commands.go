@@ -61,6 +61,14 @@ func cmdServe(args []string, version string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if _, err := os.Stat(*file); os.IsNotExist(err) {
+		s, err := store.Init(*file)
+		if err != nil {
+			return err
+		}
+		s.Close()
+		fmt.Fprintf(os.Stderr, "otak: vault baru otomatis dibuat di %s\n", *file)
+	}
 	b, err := openBrain(*file, false, false)
 	if err != nil {
 		return err
@@ -69,13 +77,13 @@ func cmdServe(args []string, version string) error {
 
 	st := b.Status()
 	fmt.Fprintf(os.Stderr, "otak serve v%s\n", version)
-	fmt.Fprintf(os.Stderr, "  file     : %s (%d notes, %d atoms)\n", st.Path, st.Notes, st.Atoms)
+	fmt.Fprintf(os.Stderr, "  file     : %s (%d notes, %d artifacts, %d atoms)\n", st.Path, st.Notes, st.Artifacts, st.Atoms)
 	fmt.Fprintf(os.Stderr, "  device   : %s\n", st.Meta.DeviceID)
 	fmt.Fprintf(os.Stderr, "  embedder : %s\n", orNone(st.Embedder))
 	for _, w := range b.Warnings() {
 		fmt.Fprintf(os.Stderr, "  warning  : %s\n", w)
 	}
-	fmt.Fprintln(os.Stderr, "  MCP stdio aktif (9 tool + resources + prompts).")
+	fmt.Fprintln(os.Stderr, "  MCP stdio aktif (12 tool + resources + prompts).")
 	return mcp.Serve(context.Background(), b, version)
 }
 
